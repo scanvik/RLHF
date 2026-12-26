@@ -290,6 +290,25 @@ class TestM5GRPO(unittest.TestCase):
                     reward_fn=lambda completions: [1.0],
                 )
 
+    def test_verifiable_accuracy_reads_final_answer_and_common_formats(self):
+        """Verify a corrected answer wins and common number formats are accepted."""
+        engine = VerifiableRewardEngine()
+        corrected = "<think>x</think><answer>5</answer> Wait, no. <answer>7</answer>"
+        cases = [
+            (corrected, "7", 1.0),
+            (corrected, "5", 0.0),
+            (r"\boxed{\frac{1}{2}}", r"\frac{1}{2}", 1.0),
+            (r"\boxed{5}, no: \boxed{7}", "7", 1.0),
+            (r"<answer>\boxed{42}</answer>", "42", 1.0),
+            ("<answer>1,000</answer>", "1000", 1.0),
+            ("<answer>$1,234,567.5</answer>", "1234567.5", 1.0),
+            ("<answer>1,2</answer>", "12", 0.0),
+            ("<answer>1,0000</answer>", "10000", 0.0),
+        ]
+        for text, truth, expected in cases:
+            with self.subTest(text=text, truth=truth):
+                self.assertEqual(engine.compute_accuracy_reward(text, truth), expected)
+
 
 if __name__ == "__main__":
     unittest.main()

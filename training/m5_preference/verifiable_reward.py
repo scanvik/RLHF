@@ -16,7 +16,9 @@ class VerifiableRewardEngine:
 
     THINK_REGEX = re.compile(r"<think>(.*?)</think>", re.DOTALL)
     ANSWER_REGEX = re.compile(r"<answer>(.*?)</answer>", re.DOTALL)
-    BOXED_REGEX = re.compile(r"\\boxed\{([^}]+)\}")
+    # One level of nested braces, so \boxed{\frac{1}{2}} is read whole.
+    BOXED_REGEX = re.compile(r"\\boxed\{((?:[^{}]|\{[^{}]*\})+)\}")
+    THOUSANDS_REGEX = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
 
     def __init__(
         self,
@@ -62,29 +64,33 @@ class VerifiableRewardEngine:
         return 1.0
 
     def extract_answer(self, text: str) -> Optional[str]:
-        """Extract final predicted answer from <answer> tags or \\boxed{} notation.
+        """Extract the last predicted answer from <answer> tags or \\boxed{} notation.
 
         Returns:
             Normalized extracted answer string, or None if no tag found.
         """
         # Primary check: <answer>...</answer>
-        answer_match = self.ANSWER_REGEX.search(text)
-        if answer_match:
-            return answer_match.group(1).strip()
+        answers = self.ANSWER_REGEX.findall(text)
+        if answers:
+            text = answers[-1]
 
-        # Fallback check: \boxed{...}
-        boxed_match = self.BOXED_REGEX.search(text)
-        if boxed_match:
-            return boxed_match.group(1).strip()
+        # \boxed{...}, either inside the answer tag or as the fallback
+        boxed = self.BOXED_REGEX.findall(text)
+        if boxed:
+            return boxed[-1].strip()
 
-        return None
+        return answers[-1].strip() if answers else None
+
+    def _to_float(self, value: str) -> float:
+        """Parse a number that may be written like $1,000."""
+        return float(self.THOUSANDS_REGEX.sub("", value.removeprefix("$")))
 
     def compute_accuracy_reward(self, text: str, ground_truth: str) -> float:
         """Evaluate mathematical or exact match accuracy of extracted answer against ground truth.
 
         Supports:
         - String exact match (case/whitespace insensitive).
-        - Numerical float equivalence (e.g. "42" == "42.0").
+        - Numerical float equivalence (e.g. "42" == "42.0", "$1,000" == "1000").
 
         Returns:
             1.0 if match confirmed, 0.0 otherwise.
@@ -102,8 +108,8 @@ class VerifiableRewardEngine:
 
         # 2. Numerical equivalence check
         try:
-            val_pred = float(pred_clean)
-            val_gt = float(gt_clean)
+            val_pred = self._to_float(pred_clean)
+            val_gt = self._to_float(gt_clean)
             if abs(val_pred - val_gt) < 1e-5:
                 return 1.0
         except ValueError:
