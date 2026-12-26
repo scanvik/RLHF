@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import threading
 from pathlib import Path
 
 from loguru import logger
@@ -38,7 +39,7 @@ class LiveKnowledgeService:
         self.cluster_deduplicator = ClusterDeduplicator()
         self.replay_buffer = ExperienceReplayBuffer(anchor_ratio=settings.ANCHOR_DATA_RATIO)
         self.replay_buffer.add_anchor_data(DEFAULT_ANCHOR_BASELINE)
-        self._lock = asyncio.Lock()
+        self._state_lock = threading.Lock()
         self._load_corpus()
 
     def _load_corpus(self) -> None:
@@ -46,44 +47,41 @@ class LiveKnowledgeService:
             return
         loaded = 0
         with self.corpus_path.open(encoding="utf-8") as corpus_file:
-            for line in corpus_file:
+            for line_number, line in enumerate(corpus_file, start=1):
                 if not line.strip():
                     continue
-                item = json.loads(line)
-                document = RetrievalDocument(
-                    doc_id=item["sha256_hash"],
-                    text=item["text"],
-                    url=item["url"],
-                    metadata={"sha256_hash": item["sha256_hash"]},
-                )
-                self.curation.process_document(
-                    ScrapedDocumentSchema(
-                        url=item["url"],
-                        raw_html=item["text"],
-                        clean_markdown=item["text"],
-                        sha256_hash=item["sha256_hash"],
+                try:
+                    item = json.loads(line)
+                    sha256_hash = item["sha256_hash"]
+                    text = item["text"]
+                    url = item["url"]
+                    if not (isinstance(sha256_hash, str) and isinstance(text, str) and isinstance(url, str)):
+                        raise TypeError("sha256_hash, text, and url must be strings.")
+                    document = RetrievalDocument(
+                        doc_id=sha256_hash,
+                        text=text,
+                        url=url,
+                        metadata={"sha256_hash": sha256_hash},
                     )
-                )
+                    scraped = ScrapedDocumentSchema(
+                        url=url,
+                        raw_html=text,
+                        clean_markdown=text,
+                        sha256_hash=sha256_hash,
+                    )
+                except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+                    logger.warning(
+                        f"Skipping malformed corpus record on line {line_number} of {self.corpus_path}: {exc}"
+                    )
+                    continue
+                self.curation.process_document(scraped)
                 self.retriever.add_document(document)
-                self.replay_buffer.add_web_data([item["text"]])
+                self.replay_buffer.add_web_data([text])
                 loaded += 1
         logger.info(f"Loaded {loaded} persistent knowledge documents from {self.corpus_path}")
 
-    async def collect_and_index(self, query: str, max_results: int = 5) -> dict:
-        async with self._lock:
-            intent, scraped_docs = await self.router.route_and_fetch(
-                query,
-                max_results=max_results,
-            )
-            if not scraped_docs:
-                return {
-                    "intent": intent.value,
-                    "fetched": 0,
-                    "accepted": 0,
-                    "indexed": 0,
-                    "filter_stats": {},
-                }
-
+    def _curate_persist_and_index(self, intent, scraped_docs) -> dict:
+        with self._state_lock:
             cleaned_docs, filter_stats = self.curation.process_batch(scraped_docs)
             candidate_pairs = []
             for index, left in enumerate(cleaned_docs):
@@ -131,3 +129,18 @@ class LiveKnowledgeService:
                 "cluster_stats": cluster_stats,
                 "replay_stats": self.replay_buffer.get_stats(),
             }
+
+    async def collect_and_index(self, query: str, max_results: int = 5) -> dict:
+        intent, scraped_docs = await self.router.route_and_fetch(
+            query,
+            max_results=max_results,
+        )
+        if not scraped_docs:
+            return {
+                "intent": intent.value,
+                "fetched": 0,
+                "accepted": 0,
+                "indexed": 0,
+                "filter_stats": {},
+            }
+        return await asyncio.to_thread(self._curate_persist_and_index, intent, scraped_docs)

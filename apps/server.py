@@ -83,11 +83,18 @@ def create_app(
     use_ollama_backend = is_default_app
 
     def promote_ollama_candidate(model_tag: str) -> int:
-        version = mgr.promote_candidate(candidate_model=model_tag)
-        orch.active_model = model_tag
-        orch.model_version = version
-        orch.semantic_cache.clear()
-        return version
+        return mgr.promote_candidate(
+            candidate_model=model_tag,
+            on_commit=sync_orchestrator_model(model_tag),
+        )
+
+    def sync_orchestrator_model(model: Any):
+        def _commit(version: int) -> None:
+            orch.active_model = model
+            orch.model_version = version
+            orch.semantic_cache.clear()
+
+        return _commit
 
     def submit_training_job() -> tuple[str, bool]:
         if worker is None or jobs is None:
@@ -179,8 +186,26 @@ def create_app(
             learning_job_id = None
             collection = None
             should_train = False
+            skip_cache_lookup = False
+
             if knowledge is not None:
+                def _try_cache():
+                    with mgr.read_context():
+                        cached = orch.try_cached_query(req.query)
+                        if cached is not None:
+                            cached["model_version"] = mgr.model_version
+                        return cached
+
+                cached_result = await run_in_threadpool(_try_cache)
+                if cached_result is not None:
+                    cached_result["learning_job_id"] = None
+                    cached_result["research"] = None
+                    return QueryResponse(**cached_result)
+
+                skip_cache_lookup = True
                 collection = await knowledge.collect_and_index(req.query)
+                if collection.get("indexed", 0) > 0:
+                    orch.semantic_cache.clear()
                 minimum_documents = int(os.getenv("LEARNING_TRIGGER_THRESHOLD", "5"))
                 web_count = collection.get("replay_stats", {}).get("web_count", 0)
                 should_train = (
@@ -189,30 +214,36 @@ def create_app(
                     and jobs is not None
                     and jobs.active_job_id() is None
                 )
-            with mgr.read_context() as active_model:
-                model_version = mgr.model_version
-                result = await run_in_threadpool(
-                    orch.process_query,
-                    query=req.query,
-                    top_k=req.top_k,
-                    active_model=active_model,
-                    generator_fn=(
-                        generate_with_ollama
-                        if (
-                            isinstance(active_model, str)
-                            and (
-                                use_ollama_backend
-                                or active_model
-                                in {settings.DEFAULT_MODEL, settings.FALLBACK_MODEL}
-                                or active_model.startswith("rlhf-candidate-")
+
+            def _run_query():
+                # Acquire RWLock inside worker thread so event loop never blocks across await.
+                with mgr.read_context() as active_model:
+                    model_version = mgr.model_version
+                    res = orch.process_query(
+                        query=req.query,
+                        top_k=req.top_k,
+                        active_model=active_model,
+                        skip_cache_lookup=skip_cache_lookup,
+                        generator_fn=(
+                            generate_with_ollama
+                            if (
+                                isinstance(active_model, str)
+                                and (
+                                    use_ollama_backend
+                                    or active_model
+                                    in {settings.DEFAULT_MODEL, settings.FALLBACK_MODEL}
+                                    or active_model.startswith("rlhf-candidate-")
+                                )
                             )
-                        )
-                        else None
-                    ),
-                )
+                            else None
+                        ),
+                    )
+                    res["model_version"] = model_version
+                    return res
+
+            result = await run_in_threadpool(_run_query)
             if should_train:
                 learning_job_id, _ = submit_training_job()
-            result["model_version"] = model_version
             result["learning_job_id"] = learning_job_id
             result["research"] = collection
             return QueryResponse(**result)
@@ -257,12 +288,13 @@ def create_app(
                 force=req.force,
             )
             if report.get("status") == "PROMOTED":
-                mgr.promote_candidate(
+                await run_in_threadpool(
+                    mgr.promote_candidate,
                     candidate_model=orch.active_model,
                     new_version=orch.model_version,
                 )
             elif report.get("status") == "ROLLED_BACK":
-                mgr.rollback_to_anchor()
+                await run_in_threadpool(mgr.rollback_to_anchor)
             return report
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e)) from e
@@ -285,10 +317,12 @@ def create_app(
                 detail="No trained candidate model is available to promote.",
             )
         try:
-            new_v = mgr.promote_candidate(candidate_model=cand, new_version=req.version)
-            orch.active_model = cand
-            orch.model_version = new_v
-            orch.semantic_cache.clear()
+            new_v = await run_in_threadpool(
+                mgr.promote_candidate,
+                candidate_model=cand,
+                new_version=req.version,
+                on_commit=sync_orchestrator_model(cand),
+            )
             return {
                 "status": "PROMOTED",
                 "new_version": new_v,
@@ -300,10 +334,10 @@ def create_app(
     @app.post("/models/rollback")
     async def rollback_model():
         try:
-            new_v = mgr.rollback_to_anchor()
-            orch.active_model = mgr.anchor_model
-            orch.model_version = new_v
-            orch.semantic_cache.clear()
+            new_v = await run_in_threadpool(
+                mgr.rollback_to_anchor,
+                on_commit=sync_orchestrator_model(mgr.anchor_model),
+            )
             return {
                 "status": "ROLLED_BACK",
                 "model_version": new_v,

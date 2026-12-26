@@ -131,50 +131,65 @@ class ContinualLearningOrchestrator:
             sentence = sentence[:597].rsplit(" ", maxsplit=1)[0] + "..."
         return f"{sentence} [{best_source_index}]"
 
+    def try_cached_query(self, query: str) -> Optional[Dict[str, Any]]:
+        """Check L1 Semantic Cache and record hit telemetry without invoking retrieval."""
+        clean_query = query.strip()
+        cache_hit = self.semantic_cache.lookup(clean_query)
+        if cache_hit is None:
+            return None
+        cached_resp, sim, meta = cache_hit
+        with self._model_lock:
+            self.total_queries_served += 1
+            version_snapshot = self.model_version
+        self.event_queue.enqueue(
+            TelemetryEvent(
+                event_type="query_cache_hit",
+                payload={"query": clean_query, "similarity": sim},
+            )
+        )
+        return {
+            "query": clean_query,
+            "response": cached_resp,
+            "cached": True,
+            "similarity": sim,
+            "evidence": meta.get("evidence", []),
+            "model_version": version_snapshot,
+        }
+
     def process_query(
         self,
         query: str,
         top_k: int = 3,
         generator_fn: Optional[Callable[[str, List[SearchResult], Any], str]] = None,
         active_model: Any = _USE_ORCHESTRATOR_MODEL,
+        skip_cache_lookup: bool = False,
     ) -> Dict[str, Any]:
         """High-concurrency query path: Semantic Cache -> Hybrid Retrieval -> Active Model.
 
         Bypasses retrieval and inference if query hits L1 semantic cache (< 5ms).
         Emits non-blocking telemetry events for out-of-band continuous ingestion.
         """
-        self.total_queries_served += 1
         clean_query = query.strip()
 
         # Step 1: L1 Semantic Cache lookup
-        cache_hit = self.semantic_cache.lookup(clean_query)
-        if cache_hit is not None:
-            cached_resp, sim, meta = cache_hit
-            # Emit telemetry
-            self.event_queue.enqueue(
-                TelemetryEvent(
-                    event_type="query_cache_hit",
-                    payload={"query": clean_query, "similarity": sim},
-                )
-            )
-            return {
-                "query": clean_query,
-                "response": cached_resp,
-                "cached": True,
-                "similarity": sim,
-                "evidence": meta.get("evidence", []),
-                "model_version": self.model_version,
-            }
+        if not skip_cache_lookup:
+            cached = self.try_cached_query(clean_query)
+            if cached is not None:
+                return cached
+
+        with self._model_lock:
+            self.total_queries_served += 1
+            version_snapshot = self.model_version
+            current_model = self.active_model if active_model is _USE_ORCHESTRATOR_MODEL else active_model
+
+        # Snapshot cache generation before retrieval/inference so a concurrent hot-swap
+        # or rollback cannot be re-poisoned by this in-flight response.
+        cache_generation = self.semantic_cache.generation
 
         # Step 2: L2 Hybrid Retrieval lookup
         evidence = self.retriever.retrieve(clean_query, top_k=top_k)
 
         # Step 3: Inference generation
-        if active_model is _USE_ORCHESTRATOR_MODEL:
-            with self._model_lock:
-                current_model = self.active_model
-        else:
-            current_model = active_model
 
         if generator_fn is not None and not evidence:
             response = "I couldn't find source evidence to answer this query."
@@ -231,16 +246,18 @@ class ContinualLearningOrchestrator:
                 )
                 response = self._extractive_fallback(clean_query, evidence)
 
-        # Step 4: Populate L1 Semantic Cache
+        # Step 4: Populate L1 Semantic Cache (skip caching empty-evidence fallbacks & stale epochs)
         evidence_dicts = [
             {"doc_id": e.doc_id, "text": e.text, "url": e.url, "score": e.score}
             for e in evidence
         ]
-        self.semantic_cache.put(
-            query=clean_query,
-            response=response,
-            metadata={"evidence": evidence_dicts},
-        )
+        if evidence:
+            self.semantic_cache.put(
+                query=clean_query,
+                response=response,
+                metadata={"evidence": evidence_dicts},
+                expected_generation=cache_generation,
+            )
 
         # Step 5: Non-blocking asynchronous event emission for request coalescing
         self.coalescer.add_query(clean_query)
@@ -257,7 +274,7 @@ class ContinualLearningOrchestrator:
             "cached": False,
             "similarity": 0.0,
             "evidence": evidence_dicts,
-            "model_version": self.model_version,
+            "model_version": version_snapshot,
         }
 
     def ingest_coalesced_knowledge(

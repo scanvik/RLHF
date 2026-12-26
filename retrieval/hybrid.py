@@ -1,4 +1,5 @@
 from collections import defaultdict
+import threading
 from typing import Any, Callable, Dict, List, Optional, Sequence, Union
 
 import numpy as np
@@ -33,34 +34,42 @@ class HybridRetriever:
         self.bm25_weight = float(bm25_weight)
         self.dense_weight = float(dense_weight)
 
+        self._lock = threading.RLock()
         self.documents: Dict[str, RetrievalDocument] = {}
+        self.documents.update(self.bm25.documents)
+        self.documents.update(self.dense.documents)
 
     def add_document(
         self,
         document: RetrievalDocument,
         embedding: Optional[Union[torch.Tensor, np.ndarray, Sequence[float]]] = None,
     ) -> None:
-        """Index a document into both BM25 and Dense indices."""
-        self.documents[document.doc_id] = document
-        self.bm25.add_document(document)
-        self.dense.add_document(document, embedding=embedding)
+        """Index a document atomically into both BM25 and Dense indices."""
+        with self._lock:
+            # Validate and insert dense first so invalid embeddings cannot leave BM25 desynchronized.
+            self.dense.add_document(document, embedding=embedding)
+            self.bm25.add_document(document)
+            self.documents[document.doc_id] = document
 
     def add_documents(
         self,
         documents: List[RetrievalDocument],
         embeddings: Optional[Sequence[Union[torch.Tensor, np.ndarray, Sequence[float]]]] = None,
     ) -> None:
-        """Batch add documents into both indices."""
-        for i, doc in enumerate(documents):
-            emb = embeddings[i] if embeddings is not None else None
-            self.add_document(doc, embedding=emb)
+        """Batch add documents into both indices under a single lock."""
+        with self._lock:
+            self.dense.add_documents(documents, embeddings=embeddings)
+            self.bm25.add_documents(documents)
+            for doc in documents:
+                self.documents[doc.doc_id] = doc
 
     def remove_document(self, doc_id: str) -> None:
         """Remove document from both indices."""
-        if doc_id in self.documents:
-            del self.documents[doc_id]
-        self.bm25.remove_document(doc_id)
-        self.dense.remove_document(doc_id)
+        with self._lock:
+            if doc_id in self.documents:
+                del self.documents[doc_id]
+            self.bm25.remove_document(doc_id)
+            self.dense.remove_document(doc_id)
 
     def retrieve(
         self,
@@ -86,29 +95,30 @@ class HybridRetriever:
         Returns:
             List of fused SearchResult objects ranked descending.
         """
-        if len(self.documents) == 0:
-            return []
+        with self._lock:
+            if len(self.documents) == 0:
+                return []
 
-        pool_size = max(top_k * candidate_pool_multiplier, 20)
-        bm25_results = self.bm25.search(query, top_k=pool_size)
-        dense_results = self.dense.search(query_embedding if query_embedding is not None else query, top_k=pool_size)
+            pool_size = max(top_k * candidate_pool_multiplier, 20)
+            bm25_results = self.bm25.search(query, top_k=pool_size)
+            dense_results = self.dense.search(query_embedding if query_embedding is not None else query, top_k=pool_size)
 
-        if fusion_mode == "rrf":
-            return self._fuse_rrf(
-                bm25_results=bm25_results,
-                dense_results=dense_results,
-                top_k=top_k,
-                k_rrf=k_rrf or self.k_rrf,
-            )
-        elif fusion_mode == "blend":
-            return self._fuse_convex(
-                bm25_results=bm25_results,
-                dense_results=dense_results,
-                top_k=top_k,
-                alpha=alpha,
-            )
-        else:
-            raise ValueError(f"Unknown fusion_mode '{fusion_mode}'. Must be 'rrf' or 'blend'.")
+            if fusion_mode == "rrf":
+                return self._fuse_rrf(
+                    bm25_results=bm25_results,
+                    dense_results=dense_results,
+                    top_k=top_k,
+                    k_rrf=k_rrf if k_rrf is not None else self.k_rrf,
+                )
+            elif fusion_mode == "blend":
+                return self._fuse_convex(
+                    bm25_results=bm25_results,
+                    dense_results=dense_results,
+                    top_k=top_k,
+                    alpha=alpha,
+                )
+            else:
+                raise ValueError(f"Unknown fusion_mode '{fusion_mode}'. Must be 'rrf' or 'blend'.")
 
     def _fuse_rrf(
         self,
@@ -227,10 +237,12 @@ class HybridRetriever:
 
     def clear(self) -> None:
         """Clear all indexed documents."""
-        self.documents.clear()
-        self.bm25.clear()
-        self.dense.clear()
+        with self._lock:
+            self.documents.clear()
+            self.bm25.clear()
+            self.dense.clear()
 
     def __len__(self) -> int:
-        return len(self.documents)
+        with self._lock:
+            return len(self.documents)
 

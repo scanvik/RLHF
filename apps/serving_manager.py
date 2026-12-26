@@ -1,8 +1,7 @@
-from contextlib import contextmanager
 from collections import defaultdict
+from contextlib import contextmanager
 import threading
-import time
-from typing import Any, Dict, Generator, Optional
+from typing import Any, Callable, Dict, Generator, Optional
 
 
 class ModelServingManager:
@@ -70,6 +69,7 @@ class ModelServingManager:
         self,
         candidate_model: Any,
         new_version: Optional[int] = None,
+        on_commit: Optional[Callable[[int], None]] = None,
     ) -> int:
         """Atomically hot-swap active model with candidate model under exclusive write lock.
 
@@ -81,23 +81,26 @@ class ModelServingManager:
                 self._writers_ok.wait()
             self._waiting_writers -= 1
             self._writing = True
-
-        try:
-            self.candidate_model = candidate_model
-            self.active_model = candidate_model
-            if new_version is not None:
-                self.model_version = int(new_version)
-            else:
-                self.model_version += 1
-            self.total_promotions += 1
-            return self.model_version
-        finally:
-            with self._lock:
+            try:
+                self.candidate_model = candidate_model
+                self.active_model = candidate_model
+                if new_version is not None:
+                    self.model_version = int(new_version)
+                else:
+                    self.model_version += 1
+                self.total_promotions += 1
+                if on_commit is not None:
+                    on_commit(self.model_version)
+                return self.model_version
+            finally:
                 self._writing = False
                 self._readers_ok.notify_all()
                 self._writers_ok.notify_all()
 
-    def rollback_to_anchor(self) -> int:
+    def rollback_to_anchor(
+        self,
+        on_commit: Optional[Callable[[int], None]] = None,
+    ) -> int:
         """Atomically revert active serving model to golden baseline anchor under exclusive write lock."""
         with self._lock:
             self._waiting_writers += 1
@@ -105,14 +108,14 @@ class ModelServingManager:
                 self._writers_ok.wait()
             self._waiting_writers -= 1
             self._writing = True
-
-        try:
-            self.active_model = self.anchor_model
-            self.model_version = 0
-            self.total_rollbacks += 1
-            return self.model_version
-        finally:
-            with self._lock:
+            try:
+                self.active_model = self.anchor_model
+                self.model_version = 0
+                self.total_rollbacks += 1
+                if on_commit is not None:
+                    on_commit(self.model_version)
+                return self.model_version
+            finally:
                 self._writing = False
                 self._readers_ok.notify_all()
                 self._writers_ok.notify_all()

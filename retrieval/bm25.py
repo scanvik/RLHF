@@ -1,5 +1,6 @@
 import math
 import re
+import threading
 from collections import Counter, defaultdict
 from typing import Dict, List, Optional, Set
 
@@ -19,6 +20,7 @@ class BM25Index:
         self.b = float(b)
         self.stopwords = set(stopwords) if stopwords else set()
 
+        self._lock = threading.RLock()
         self.documents: Dict[str, RetrievalDocument] = {}
         self.doc_lengths: Dict[str, int] = {}
         self.doc_term_freqs: Dict[str, Counter] = {}
@@ -36,45 +38,48 @@ class BM25Index:
 
     def add_document(self, document: RetrievalDocument) -> None:
         """Add a single document to the BM25 index."""
-        if document.doc_id in self.documents:
-            self.remove_document(document.doc_id)
-
         tokens = self.tokenize(document.text)
         doc_len = len(tokens)
         term_freqs = Counter(tokens)
 
-        self.documents[document.doc_id] = document
-        self.doc_lengths[document.doc_id] = doc_len
-        self.doc_term_freqs[document.doc_id] = term_freqs
+        with self._lock:
+            if document.doc_id in self.documents:
+                self.remove_document(document.doc_id)
 
-        for term, freq in term_freqs.items():
-            self.inverted_index[term][document.doc_id] = freq
+            self.documents[document.doc_id] = document
+            self.doc_lengths[document.doc_id] = doc_len
+            self.doc_term_freqs[document.doc_id] = term_freqs
 
-        self.total_tokens += doc_len
-        self._recompute_avgdl()
+            for term, freq in term_freqs.items():
+                self.inverted_index[term][document.doc_id] = freq
+
+            self.total_tokens += doc_len
+            self._recompute_avgdl()
 
     def add_documents(self, documents: List[RetrievalDocument]) -> None:
         """Batch add multiple documents to the BM25 index."""
-        for doc in documents:
-            self.add_document(doc)
+        with self._lock:
+            for doc in documents:
+                self.add_document(doc)
 
     def remove_document(self, doc_id: str) -> None:
         """Remove a document from the index by its ID."""
-        if doc_id not in self.documents:
-            return
+        with self._lock:
+            if doc_id not in self.documents:
+                return
 
-        doc_len = self.doc_lengths.pop(doc_id, 0)
-        self.total_tokens -= doc_len
+            doc_len = self.doc_lengths.pop(doc_id, 0)
+            self.total_tokens -= doc_len
 
-        term_freqs = self.doc_term_freqs.pop(doc_id, Counter())
-        for term in term_freqs:
-            if term in self.inverted_index and doc_id in self.inverted_index[term]:
-                del self.inverted_index[term][doc_id]
-                if not self.inverted_index[term]:
-                    del self.inverted_index[term]
+            term_freqs = self.doc_term_freqs.pop(doc_id, Counter())
+            for term in term_freqs:
+                if term in self.inverted_index and doc_id in self.inverted_index[term]:
+                    del self.inverted_index[term][doc_id]
+                    if not self.inverted_index[term]:
+                        del self.inverted_index[term]
 
-        del self.documents[doc_id]
-        self._recompute_avgdl()
+            del self.documents[doc_id]
+            self._recompute_avgdl()
 
     def _recompute_avgdl(self) -> None:
         num_docs = len(self.documents)
@@ -87,15 +92,16 @@ class BM25Index:
             IDF(t) = ln((N - n(t) + 0.5) / (n(t) + 0.5) + 1)
         Guaranteed non-negative for all 1 <= n(t) <= N.
         """
-        N = len(self.documents)
-        if N == 0:
-            return 0.0
+        with self._lock:
+            N = len(self.documents)
+            if N == 0:
+                return 0.0
 
-        n_t = len(self.inverted_index.get(term, {}))
-        if n_t == 0:
-            return 0.0
+            n_t = len(self.inverted_index.get(term, {}))
+            if n_t == 0:
+                return 0.0
 
-        return math.log(((N - n_t + 0.5) / (n_t + 0.5)) + 1.0)
+            return math.log(((N - n_t + 0.5) / (n_t + 0.5)) + 1.0)
 
     def search(self, query: str, top_k: int = 10) -> List[SearchResult]:
         """Perform BM25 search ranking across indexed documents.
@@ -108,56 +114,62 @@ class BM25Index:
             List of SearchResult objects sorted descending by score.
         """
         query_tokens = self.tokenize(query)
-        if not query_tokens or len(self.documents) == 0:
+        if not query_tokens or top_k <= 0:
             return []
 
-        # Find candidate documents containing at least one query token
-        scores: Dict[str, float] = defaultdict(float)
-        query_token_counts = Counter(query_tokens)
+        with self._lock:
+            if len(self.documents) == 0:
+                return []
 
-        for term, q_weight in query_token_counts.items():
-            idf = self.get_idf(term)
-            if idf <= 0.0:
-                continue
+            # Find candidate documents containing at least one query token
+            scores: Dict[str, float] = defaultdict(float)
+            query_token_counts = Counter(query_tokens)
 
-            posting = self.inverted_index.get(term, {})
-            for doc_id, tf in posting.items():
-                d_len = self.doc_lengths.get(doc_id, 0)
-                len_norm = (1.0 - self.b) + self.b * (d_len / self.avgdl if self.avgdl > 0 else 1.0)
-                term_score = idf * ((tf * (self.k1 + 1.0)) / (tf + self.k1 * len_norm))
-                scores[doc_id] += q_weight * term_score
+            for term, q_weight in query_token_counts.items():
+                idf = self.get_idf(term)
+                if idf <= 0.0:
+                    continue
 
-        if not scores:
-            return []
+                posting = self.inverted_index.get(term, {})
+                for doc_id, tf in posting.items():
+                    d_len = self.doc_lengths.get(doc_id, 0)
+                    len_norm = (1.0 - self.b) + self.b * (d_len / self.avgdl if self.avgdl > 0 else 1.0)
+                    term_score = idf * ((tf * (self.k1 + 1.0)) / (tf + self.k1 * len_norm))
+                    scores[doc_id] += q_weight * term_score
 
-        sorted_docs = sorted(scores.items(), key=lambda item: item[1], reverse=True)[:top_k]
+            if not scores:
+                return []
 
-        results = []
-        for rank, (doc_id, score) in enumerate(sorted_docs, start=1):
-            doc = self.documents[doc_id]
-            results.append(
-                SearchResult(
-                    doc_id=doc.doc_id,
-                    score=float(score),
-                    text=doc.text,
-                    metadata=dict(doc.metadata),
-                    url=doc.url,
-                    rank=rank,
-                    sub_scores={"bm25": float(score)},
+            sorted_docs = sorted(scores.items(), key=lambda item: item[1], reverse=True)[:top_k]
+
+            results = []
+            for rank, (doc_id, score) in enumerate(sorted_docs, start=1):
+                doc = self.documents[doc_id]
+                results.append(
+                    SearchResult(
+                        doc_id=doc.doc_id,
+                        score=float(score),
+                        text=doc.text,
+                        metadata=dict(doc.metadata),
+                        url=doc.url,
+                        rank=rank,
+                        sub_scores={"bm25": float(score)},
+                    )
                 )
-            )
 
-        return results
+            return results
 
     def clear(self) -> None:
         """Clear the entire index."""
-        self.documents.clear()
-        self.doc_lengths.clear()
-        self.doc_term_freqs.clear()
-        self.inverted_index.clear()
-        self.total_tokens = 0
-        self.avgdl = 0.0
+        with self._lock:
+            self.documents.clear()
+            self.doc_lengths.clear()
+            self.doc_term_freqs.clear()
+            self.inverted_index.clear()
+            self.total_tokens = 0
+            self.avgdl = 0.0
 
     def __len__(self) -> int:
-        return len(self.documents)
+        with self._lock:
+            return len(self.documents)
 
