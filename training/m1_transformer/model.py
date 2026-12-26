@@ -224,22 +224,32 @@ class MiniGPT(nn.Module):
         """
         idx = idx.to(self.device)
         self.eval()
+        if max_new_tokens <= 0:
+            return idx
 
         kv_caches = [KVCache() for _ in range(self.config.n_layer)] if use_cache else None
 
-        # Prefill prompt tokens
+        # Prefill prompt tokens (truncate conditioning window to block_size)
+        curr_idx = idx
         if use_cache:
-            logits, _ = self(idx, kv_caches=kv_caches)
-            curr_idx = idx
-        else:
-            curr_idx = idx
+            prefill_idx = (
+                idx if idx.size(1) <= self.config.block_size else idx[:, -self.config.block_size :]
+            )
+            logits, _ = self(prefill_idx, kv_caches=kv_caches)
 
+        idx_next: Optional[torch.Tensor] = None
         for step in range(max_new_tokens):
             if use_cache:
                 if step == 0:
                     logits_step = logits[:, -1, :]
-                else:
+                elif kv_caches is not None and kv_caches[0].seq_len < self.config.block_size:
+                    assert idx_next is not None
                     logits_step, _ = self(idx_next, kv_caches=kv_caches)
+                    logits_step = logits_step[:, -1, :]
+                else:
+                    # Context window full: fall back to sliding-window forward so learned wpe stays exact
+                    idx_cond = curr_idx[:, -self.config.block_size :]
+                    logits_step, _ = self(idx_cond)
                     logits_step = logits_step[:, -1, :]
             else:
                 idx_cond = curr_idx if curr_idx.size(1) <= self.config.block_size else curr_idx[:, -self.config.block_size :]

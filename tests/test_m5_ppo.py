@@ -215,12 +215,12 @@ class TestM5PPO(unittest.TestCase):
             ref_model=ref_model,
             reward_model=reward_model,
             loss_fn=PPOLoss(clip_ratio=0.2, clip_value=0.2, vf_coef=0.5, entropy_coef=0.01),
-            actor_optimizer=torch.optim.AdamW(self.actor.parameters(), lr=1e-3),
+            actor_optimizer=torch.optim.AdamW(self.actor.parameters(), lr=1e-4),
             critic_optimizer=torch.optim.AdamW(self.critic.parameters(), lr=2e-3),
             device=device,
         )
 
-        collator = PreferenceCollator(self.tokenizer, max_seq_len=64)
+        collator = PreferenceCollator(self.tokenizer, max_seq_len=128)
         pairs = create_default_preference_pairs()[:2]
         pref_batch = collator(pairs)
 
@@ -229,15 +229,19 @@ class TestM5PPO(unittest.TestCase):
             attention_mask=pref_batch.chosen_attention_mask,
             prompt_lengths=pref_batch.prompt_lengths,
         )
+        # Ensure completion tokens are actually active (not truncated inside prompt)
+        self.assertGreater(rollout_batch.action_mask.sum().item(), 0.0)
 
         initial_metrics = trainer.train_step(rollout_batch)
+        self.assertGreater(initial_metrics["vf_loss"], 0.0)
+        self.assertEqual(initial_metrics["clip_fraction"], 0.0)
 
         last_metrics = initial_metrics
-        for _ in range(15):
+        for _ in range(5):
             last_metrics = trainer.train_step(rollout_batch)
 
         # Verifications
-        self.assertLess(last_metrics["vf_loss"], initial_metrics["vf_loss"] + 0.1)
+        self.assertLess(last_metrics["vf_loss"], initial_metrics["vf_loss"])
         self.assertLessEqual(last_metrics["clip_fraction"], 0.6)
 
         # Checkpoint roundtrip

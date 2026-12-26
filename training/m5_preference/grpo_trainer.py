@@ -162,31 +162,36 @@ class GRPOTrainer:
         Returns:
             Dictionary of metrics (loss, policy_loss, kl_loss, mean_ratio, clip_fraction).
         """
-        self.actor.train()
+        # Disable dropout during GRPO updates so new/old/ref log-probs match on step 0
+        was_training = self.actor.training
+        self.actor.eval()
         batch = group_batch.to(self.device)
 
-        # 1. Forward current policy to get new log-probabilities
-        new_log_probs, _ = compute_token_log_probs_and_entropy(
-            self.actor, batch.input_ids
-        )
+        try:
+            # 1. Forward current policy to get new log-probabilities
+            new_log_probs, _ = compute_token_log_probs_and_entropy(
+                self.actor, batch.input_ids
+            )
 
-        # 2. Compute GRPO loss with DeepSeek unbiased KL penalty
-        loss, metrics = self.loss_fn(
-            policy_log_probs=new_log_probs,
-            old_log_probs=batch.old_log_probs,
-            advantages=batch.advantages,
-            action_mask=batch.action_mask,
-            ref_log_probs=batch.ref_log_probs,
-        )
+            # 2. Compute GRPO loss with DeepSeek unbiased KL penalty
+            loss, metrics = self.loss_fn(
+                policy_log_probs=new_log_probs,
+                old_log_probs=batch.old_log_probs,
+                advantages=batch.advantages,
+                action_mask=batch.action_mask,
+                ref_log_probs=batch.ref_log_probs,
+            )
 
-        # 3. Optimization step
-        self.optimizer.zero_grad(set_to_none=True)
-        loss.backward()
+            # 3. Optimization step
+            self.optimizer.zero_grad(set_to_none=True)
+            loss.backward()
 
-        if self.max_grad_norm > 0.0:
-            torch.nn.utils.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm)
+            if self.max_grad_norm > 0.0:
+                torch.nn.utils.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm)
 
-        self.optimizer.step()
+            self.optimizer.step()
+        finally:
+            self.actor.train(was_training)
         return metrics
 
     def save_checkpoint(self, checkpoint_path: Union[str, Path]) -> None:

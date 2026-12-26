@@ -71,7 +71,8 @@ class PPOLoss(nn.Module):
         num_active = mask.sum().clamp(min=1.0)
 
         # 1. Clipped Surrogate Policy Loss
-        log_ratio = policy_log_probs - old_log_probs
+        # Mask and clamp log_ratio before exp so padded or extreme steps cannot yield inf * 0 = NaN
+        log_ratio = torch.clamp((policy_log_probs - old_log_probs) * mask, min=-20.0, max=20.0)
         ratio = torch.exp(log_ratio)  # ρ_t
 
         surr1 = ratio * advantages

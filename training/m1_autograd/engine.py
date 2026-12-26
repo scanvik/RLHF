@@ -69,11 +69,13 @@ class Value:
         return self * other
 
     def __pow__(self, exponent: Union[int, float]) -> Value:
-        if not isinstance(exponent, (int, float)):
+        if isinstance(exponent, bool) or not isinstance(exponent, (int, float)):
             raise TypeError(f"Exponent must be numeric, got {type(exponent)}")
         out = Value(self.data**exponent, (self,), f"**{exponent}")
 
         def _backward() -> None:
+            if exponent == 0:
+                return
             self.grad += (exponent * (self.data ** (exponent - 1))) * out.grad
 
         out._backward = _backward

@@ -33,6 +33,7 @@ def compute_group_advantages(
         Standardized advantage tensor of shape (B,).
     """
     B = rewards.size(0)
+    assert group_size >= 1, f"group_size must be >= 1, got {group_size}"
     assert B % group_size == 0, (
         f"Batch size {B} must be an integer multiple of group_size {group_size}"
     )
@@ -41,7 +42,11 @@ def compute_group_advantages(
     # Reshape into (num_groups, group_size)
     grouped_rewards = rewards.view(num_groups, group_size)
     mean_r = grouped_rewards.mean(dim=-1, keepdim=True)
-    std_r = grouped_rewards.std(dim=-1, keepdim=True)
+    std_r = (
+        grouped_rewards.std(dim=-1, keepdim=True)
+        if group_size > 1
+        else torch.zeros_like(mean_r)
+    )
 
     # Standardize: handle zero variance groups
     valid_variance = std_r > 1e-6
@@ -118,8 +123,8 @@ class GRPOLoss(nn.Module):
         # Broadcast advantages of shape (B,) across sequence length (B, T)
         adv_expanded = advantages.unsqueeze(-1).expand(B, T)
 
-        # Probability ratio ρ_{i,t}
-        log_ratio = policy_log_probs - old_log_probs
+        # Probability ratio ρ_{i,t} (mask & clamp before exp to avoid inf * 0 = NaN)
+        log_ratio = torch.clamp((policy_log_probs - old_log_probs) * mask, min=-20.0, max=20.0)
         ratio = torch.exp(log_ratio)
 
         # Clipped surrogate objective
@@ -131,7 +136,7 @@ class GRPOLoss(nn.Module):
         if ref_log_probs is not None and self.kl_coef > 0.0:
             ref_logp = ref_log_probs.to(device)
             # u = exp(log π_ref - log π_policy)
-            log_u = ref_logp - policy_log_probs
+            log_u = torch.clamp((ref_logp - policy_log_probs) * mask, min=-20.0, max=20.0)
             u = torch.exp(log_u)
             kl_div = u - log_u - 1.0  # Unconditionally >= 0
         else:

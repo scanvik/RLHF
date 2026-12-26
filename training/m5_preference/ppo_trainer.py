@@ -244,42 +244,49 @@ class PPOTrainer:
         Returns:
             Dictionary of step metrics (loss, policy_loss, vf_loss, entropy, clip_fraction, approx_kl).
         """
-        self.actor.train()
-        self.critic.train()
+        # Disable dropout during PPO updates so new/old log-probs match on step 0
+        actor_was_training = self.actor.training
+        critic_was_training = self.critic.training
+        self.actor.eval()
+        self.critic.eval()
         batch = rollout_batch.to(self.device)
 
-        # 1. Forward current policy to get new log-probs and entropy
-        new_log_probs, entropy = compute_token_log_probs_and_entropy(
-            self.actor, batch.input_ids
-        )
+        try:
+            # 1. Forward current policy to get new log-probs and entropy
+            new_log_probs, entropy = compute_token_log_probs_and_entropy(
+                self.actor, batch.input_ids
+            )
 
-        # 2. Forward current critic to get new state-values
-        new_values = self.critic(batch.input_ids, batch.attention_mask)
+            # 2. Forward current critic to get new state-values
+            new_values = self.critic(batch.input_ids, batch.attention_mask)
 
-        # 3. Compute composite PPO loss
-        total_loss, metrics = self.loss_fn(
-            policy_log_probs=new_log_probs,
-            old_log_probs=batch.old_log_probs,
-            values=new_values,
-            old_values=batch.old_values,
-            advantages=batch.advantages,
-            returns=batch.returns,
-            action_mask=batch.action_mask,
-            entropy=entropy,
-        )
+            # 3. Compute composite PPO loss
+            total_loss, metrics = self.loss_fn(
+                policy_log_probs=new_log_probs,
+                old_log_probs=batch.old_log_probs,
+                values=new_values,
+                old_values=batch.old_values,
+                advantages=batch.advantages,
+                returns=batch.returns,
+                action_mask=batch.action_mask,
+                entropy=entropy,
+            )
 
-        # 4. Optimization step: Actor & Critic backpropagation
-        self.actor_optimizer.zero_grad(set_to_none=True)
-        self.critic_optimizer.zero_grad(set_to_none=True)
+            # 4. Optimization step: Actor & Critic backpropagation
+            self.actor_optimizer.zero_grad(set_to_none=True)
+            self.critic_optimizer.zero_grad(set_to_none=True)
 
-        total_loss.backward()
+            total_loss.backward()
 
-        if self.max_grad_norm > 0.0:
-            torch.nn.utils.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm)
-            torch.nn.utils.clip_grad_norm_(self.critic.parameters(), self.max_grad_norm)
+            if self.max_grad_norm > 0.0:
+                torch.nn.utils.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm)
+                torch.nn.utils.clip_grad_norm_(self.critic.parameters(), self.max_grad_norm)
 
-        self.actor_optimizer.step()
-        self.critic_optimizer.step()
+            self.actor_optimizer.step()
+            self.critic_optimizer.step()
+        finally:
+            self.actor.train(actor_was_training)
+            self.critic.train(critic_was_training)
 
         return metrics
 

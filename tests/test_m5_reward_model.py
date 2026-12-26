@@ -88,22 +88,25 @@ class TestM5RewardModel(unittest.TestCase):
 
     def test_collator_tokenization_and_padding(self):
         """Verify PreferenceCollator generates paired batch tensors with accurate masks."""
-        collator = PreferenceCollator(self.tokenizer, max_seq_len=64)
+        collator = PreferenceCollator(self.tokenizer, max_seq_len=512)
         pairs = create_default_preference_pairs()[:2]
         batch = collator(pairs)
 
         self.assertIsInstance(batch, PreferenceBatch)
-        self.assertEqual(batch.chosen_input_ids.shape, (2, 64))
-        self.assertEqual(batch.chosen_attention_mask.shape, (2, 64))
-        self.assertEqual(batch.rejected_input_ids.shape, (2, 64))
-        self.assertEqual(batch.rejected_attention_mask.shape, (2, 64))
+        self.assertEqual(batch.chosen_input_ids.shape, (2, 512))
+        self.assertEqual(batch.chosen_attention_mask.shape, (2, 512))
+        self.assertEqual(batch.rejected_input_ids.shape, (2, 512))
+        self.assertEqual(batch.rejected_attention_mask.shape, (2, 512))
         self.assertEqual(batch.margins.shape, (2,))
+        self.assertFalse(torch.equal(batch.chosen_input_ids, batch.rejected_input_ids))
 
-        # Verify mask is 1 for active tokens and 0 for trailing padding
+        # Verify mask is 1 for active tokens and 0 for real trailing padding
         mask_row = batch.chosen_attention_mask[0].tolist()
         num_active = sum(mask_row)
+        self.assertGreater(num_active, batch.prompt_lengths[0].item())
+        self.assertLess(num_active, 512)
         self.assertEqual(mask_row[:num_active], [1] * num_active)
-        self.assertEqual(mask_row[num_active:], [0] * (64 - num_active))
+        self.assertEqual(mask_row[num_active:], [0] * (512 - num_active))
 
     def test_bradley_terry_loss_numerics(self):
         """Verify Bradley-Terry loss computation, margin effect, and accuracy metric."""

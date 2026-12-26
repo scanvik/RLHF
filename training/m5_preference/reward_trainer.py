@@ -142,6 +142,7 @@ class RewardTrainer:
         best_val_loss = float("inf")
         patience_counter = 0
         global_step = 0
+        last_eval_step = -1
         best_checkpoint_path = Path(checkpoint_dir) / "best_reward_model.pt" if checkpoint_dir else None
 
         for epoch in range(epochs):
@@ -152,6 +153,7 @@ class RewardTrainer:
                 global_step += 1
 
                 if val_loader is not None and global_step % eval_every_steps == 0:
+                    last_eval_step = global_step
                     val_metrics = self.evaluate(val_loader)
                     history["val_loss"].append(val_metrics["loss"])
                     history["val_accuracy"].append(val_metrics["accuracy"])
@@ -178,8 +180,9 @@ class RewardTrainer:
                                 self.load_checkpoint(best_checkpoint_path)
                             return history
 
-            # End of epoch evaluation if val_loader provided
-            if val_loader is not None:
+            # End of epoch evaluation if val_loader provided and not just evaluated on this step
+            if val_loader is not None and global_step > 0 and last_eval_step != global_step:
+                last_eval_step = global_step
                 val_metrics = self.evaluate(val_loader)
                 history["val_loss"].append(val_metrics["loss"])
                 history["val_accuracy"].append(val_metrics["accuracy"])

@@ -11,6 +11,7 @@ Coordinates the decoupled high-throughput serving and out-of-band training lifec
 
 import copy
 import re
+import string
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
@@ -70,6 +71,36 @@ class ContinualLearningOrchestrator:
         self.latest_gating_decision: Optional[str] = None
 
         self._model_lock = threading.Lock()
+
+    @staticmethod
+    def _generate_with_minigpt(model: Any, prompt: str, max_new_tokens: int = 40) -> str:
+        """Tokenize prompt safely (building a vocab-bounded fallback tokenizer if needed) and generate."""
+        from training.m1_bigram.tokenizer import CharTokenizer
+
+        vocab_size = int(getattr(getattr(model, "config", None), "vocab_size", 0) or 0)
+        tokenizer = getattr(model, "tokenizer", None)
+        if tokenizer is None or not getattr(tokenizer, "stoi", None):
+            fallback_chars = string.printable
+            if vocab_size > len(fallback_chars):
+                extra = "".join(chr(i) for i in range(128, 128 + vocab_size - len(fallback_chars)))
+                fallback_chars = fallback_chars + extra
+            elif vocab_size > 0:
+                fallback_chars = fallback_chars[:vocab_size]
+            tokenizer = CharTokenizer(fallback_chars)
+
+        tokens = tokenizer.encode(prompt)
+        if vocab_size > 0:
+            tokens = [t for t in tokens if 0 <= t < vocab_size]
+        if not tokens:
+            tokens = [0]
+
+        device = getattr(model, "device", torch.device("cpu"))
+        idx = torch.tensor([tokens], dtype=torch.long, device=device)
+        max_block = getattr(getattr(model, "config", None), "block_size", 256)
+        if idx.size(1) > max_block:
+            idx = idx[:, -max_block:]
+        gen_tokens = model.generate(idx, max_new_tokens=max_new_tokens)
+        return tokenizer.decode(gen_tokens[0].tolist()[idx.size(1):])
 
     @staticmethod
     def _extractive_fallback(query: str, evidence: list[SearchResult]) -> str:
@@ -181,17 +212,8 @@ class ContinualLearningOrchestrator:
         elif generator_fn is not None:
             response = generator_fn(clean_query, evidence, current_model)
         elif hasattr(current_model, "transformer") or hasattr(current_model, "config"):
-            from training.m1_bigram.tokenizer import CharTokenizer
-            tokenizer = getattr(current_model, "tokenizer", None) or CharTokenizer()
             prompt_context = f"Context: {' '.join([e.text for e in evidence])}\nQuestion: {clean_query}\nAnswer:"
-            tokens = tokenizer.encode(prompt_context)
-            device = getattr(current_model, "device", torch.device("cpu"))
-            idx = torch.tensor([tokens], dtype=torch.long, device=device)
-            max_block = getattr(current_model.config, "block_size", 256)
-            if idx.size(1) > max_block:
-                idx = idx[:, -max_block:]
-            gen_tokens = current_model.generate(idx, max_new_tokens=40)
-            response = tokenizer.decode(gen_tokens[0].tolist()[idx.size(1):])
+            response = self._generate_with_minigpt(current_model, prompt_context, max_new_tokens=40)
         elif hasattr(current_model, "generate") and callable(current_model.generate):
             prompt_context = f"Context: {' '.join([e.text for e in evidence])}\nQuestion: {clean_query}\nAnswer:"
             try:
@@ -368,18 +390,7 @@ class ContinualLearningOrchestrator:
         cand_fn = candidate_generate_fn
         if cand_fn is None:
             if hasattr(self.candidate_model, "transformer") or hasattr(self.candidate_model, "config"):
-                def _cand_gen(p: str) -> str:
-                    from training.m1_bigram.tokenizer import CharTokenizer
-                    tokenizer = getattr(self.candidate_model, "tokenizer", None) or CharTokenizer()
-                    tokens = tokenizer.encode(p)
-                    device = getattr(self.candidate_model, "device", torch.device("cpu"))
-                    idx = torch.tensor([tokens], dtype=torch.long, device=device)
-                    max_block = getattr(self.candidate_model.config, "block_size", 256)
-                    if idx.size(1) > max_block:
-                        idx = idx[:, -max_block:]
-                    gen = self.candidate_model.generate(idx, max_new_tokens=40)
-                    return tokenizer.decode(gen[0].tolist()[idx.size(1):])
-                cand_fn = _cand_gen
+                cand_fn = lambda p: self._generate_with_minigpt(self.candidate_model, p, max_new_tokens=40)
             elif hasattr(self.candidate_model, "generate") and callable(self.candidate_model.generate):
                 cand_fn = lambda p: str(self.candidate_model.generate(p))
             else:
@@ -394,18 +405,7 @@ class ContinualLearningOrchestrator:
         base_fn = baseline_generate_fn
         if base_fn is None:
             if hasattr(self.active_model, "transformer") or hasattr(self.active_model, "config"):
-                def _base_gen(p: str) -> str:
-                    from training.m1_bigram.tokenizer import CharTokenizer
-                    tokenizer = getattr(self.active_model, "tokenizer", None) or CharTokenizer()
-                    tokens = tokenizer.encode(p)
-                    device = getattr(self.active_model, "device", torch.device("cpu"))
-                    idx = torch.tensor([tokens], dtype=torch.long, device=device)
-                    max_block = getattr(self.active_model.config, "block_size", 256)
-                    if idx.size(1) > max_block:
-                        idx = idx[:, -max_block:]
-                    gen = self.active_model.generate(idx, max_new_tokens=40)
-                    return tokenizer.decode(gen[0].tolist()[idx.size(1):])
-                base_fn = _base_gen
+                base_fn = lambda p: self._generate_with_minigpt(self.active_model, p, max_new_tokens=40)
             elif hasattr(self.active_model, "generate") and callable(self.active_model.generate):
                 base_fn = lambda p: str(self.active_model.generate(p))
             else:

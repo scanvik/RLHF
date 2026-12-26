@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import json
 import os
 import re
@@ -15,6 +16,7 @@ from uuid import uuid4
 import httpx
 
 from core.config import settings
+from curation.contamination import BenchmarkContaminationGuard
 from curation.orchestrator import DEFAULT_ANCHOR_BASELINE
 from evaluation.benchmark_suite import GoldenBenchmarkSuite
 from evaluation.statistical_gating import GateDecision, StatisticalReleaseGate
@@ -28,9 +30,31 @@ def _anchor_examples() -> list[tuple[str, str]]:
     return examples
 
 
+def _build_training_mix(
+    anchor: list[tuple[str, str]],
+    web: list[tuple[str, str]],
+) -> list[tuple[str, str]]:
+    """Interleave 70% anchor and 30% web pairs while cycling through every record in both pools."""
+    if not anchor or not web:
+        raise ValueError("Both anchor and web example pools must be non-empty.")
+    total_slots = max(len(anchor), len(web)) * 10
+    pairs: list[tuple[str, str]] = []
+    anchor_idx = 0
+    web_idx = 0
+    for slot in range(total_slots):
+        if slot % 10 < 7:
+            pairs.append(anchor[anchor_idx % len(anchor)])
+            anchor_idx += 1
+        else:
+            pairs.append(web[web_idx % len(web)])
+            web_idx += 1
+    return pairs
+
+
 def _read_web_examples(corpus_path: Path) -> list[tuple[str, str]]:
     if not corpus_path.exists():
         raise FileNotFoundError(f"No collected knowledge corpus exists at {corpus_path}.")
+    contamination_guard: BenchmarkContaminationGuard | None = None
     examples = []
     with corpus_path.open(encoding="utf-8") as corpus_file:
         for line_number, line in enumerate(corpus_file, start=1):
@@ -69,6 +93,18 @@ def _read_web_examples(corpus_path: Path) -> list[tuple[str, str]]:
                 if normalized_answer == normalized_source:
                     raise ValueError(
                         f"Corpus record on line {line_number} uses the complete source as its answer."
+                    )
+                if contamination_guard is None:
+                    contamination_guard = BenchmarkContaminationGuard(ngram_size=13)
+                    GoldenBenchmarkSuite.load_default_suite().register_with_contamination_guard(
+                        contamination_guard
+                    )
+                is_leaked, _ = contamination_guard.is_contaminated(
+                    f"{text}\n{instruction}\n{answer}"
+                )
+                if is_leaked:
+                    raise ValueError(
+                        f"Corpus record on line {line_number} leaks a golden release benchmark case."
                     )
                 examples.append(
                     (
@@ -126,7 +162,9 @@ class HuggingFaceLoRAWorker:
                 "Hugging Face training dependencies are missing; sync pyproject.toml first."
             ) from exc
 
-        if not torch.cuda.is_available():
+        has_mps = hasattr(torch.backends, "mps") and torch.backends.mps.is_available()
+        has_accel = torch.cuda.is_available() or has_mps
+        if not has_accel:
             torch.set_num_threads(min(4, os.cpu_count() or 1))
         max_steps = int(os.getenv("HF_SFT_MAX_STEPS", "20"))
         if max_steps < 1:
@@ -204,11 +242,7 @@ class HuggingFaceLoRAWorker:
                 "attention_mask": attention_mask,
             }
         anchor = _anchor_examples()
-        anchor = _anchor_examples()
-        pairs = [
-            (anchor[index % len(anchor)] if index % 10 < 7 else web[index % len(web)])
-            for index in range(max(len(anchor), len(web)) * 10)
-        ]
+        pairs = _build_training_mix(anchor, web)
         dataset = CompletionDataset(pairs)
         model = AutoModelForCausalLM.from_pretrained(
             self.base_model,
@@ -236,7 +270,7 @@ class HuggingFaceLoRAWorker:
             save_strategy="no",
             report_to=[],
             dataloader_num_workers=0,
-            use_cpu=not torch.cuda.is_available(),
+            use_cpu=not has_accel,
             gradient_checkpointing=True,
             gradient_checkpointing_kwargs={"use_reentrant": False},
             fp16=False,
@@ -362,20 +396,31 @@ class HuggingFaceLoRAWorker:
         scores = {}
         for case in suite.cases:
             messages = [{"role": "user", "content": self._benchmark_prompt(case)}]
-            input_ids = tokenizer.apply_chat_template(
+            encoded = tokenizer.apply_chat_template(
                 messages,
                 tokenize=True,
                 add_generation_prompt=True,
                 return_tensors="pt",
-            ).to(next(model.parameters()).device)
+            )
+            # transformers>=5 returns a BatchEncoding mapping rather than a raw Tensor
+            if isinstance(encoded, Mapping):
+                input_ids = encoded["input_ids"]
+                attention_mask = encoded.get("attention_mask")
+            else:
+                input_ids = encoded
+                attention_mask = None
+            device = next(model.parameters()).device
+            input_ids = input_ids.to(device)
+            gen_kwargs: dict[str, Any] = {
+                "max_new_tokens": 120,
+                "do_sample": False,
+                "pad_token_id": tokenizer.pad_token_id,
+                "eos_token_id": tokenizer.eos_token_id,
+            }
+            if attention_mask is not None:
+                gen_kwargs["attention_mask"] = attention_mask.to(device)
             with torch.inference_mode():
-                output = model.generate(
-                    input_ids,
-                    max_new_tokens=120,
-                    do_sample=False,
-                    pad_token_id=tokenizer.pad_token_id,
-                    eos_token_id=tokenizer.eos_token_id,
-                )
+                output = model.generate(input_ids, **gen_kwargs)
             answer = tokenizer.decode(
                 output[0][input_ids.shape[1]:],
                 skip_special_tokens=True,
