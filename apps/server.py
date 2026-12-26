@@ -257,12 +257,13 @@ def create_app(
                 force=req.force,
             )
             if report.get("status") == "PROMOTED":
-                mgr.promote_candidate(
+                await run_in_threadpool(
+                    mgr.promote_candidate,
                     candidate_model=orch.active_model,
                     new_version=orch.model_version,
                 )
             elif report.get("status") == "ROLLED_BACK":
-                mgr.rollback_to_anchor()
+                await run_in_threadpool(mgr.rollback_to_anchor)
             return report
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e)) from e
@@ -285,7 +286,9 @@ def create_app(
                 detail="No trained candidate model is available to promote.",
             )
         try:
-            new_v = mgr.promote_candidate(candidate_model=cand, new_version=req.version)
+            new_v = await run_in_threadpool(
+                mgr.promote_candidate, candidate_model=cand, new_version=req.version
+            )
             orch.active_model = cand
             orch.model_version = new_v
             orch.semantic_cache.clear()
@@ -300,7 +303,8 @@ def create_app(
     @app.post("/models/rollback")
     async def rollback_model():
         try:
-            new_v = mgr.rollback_to_anchor()
+            # Waiting for in-flight queries on the event loop would stop them from finishing.
+            new_v = await run_in_threadpool(mgr.rollback_to_anchor)
             orch.active_model = mgr.anchor_model
             orch.model_version = new_v
             orch.semantic_cache.clear()
