@@ -82,8 +82,10 @@ def create_app(
         jobs = LearningJobManager()
     use_ollama_backend = is_default_app
 
-    def promote_ollama_candidate(model_tag: str) -> int:
-        version = mgr.promote_candidate(candidate_model=model_tag)
+    def promote_ollama_candidate(model_tag: str, expected_rollbacks: int) -> int:
+        version = mgr.promote_candidate(
+            candidate_model=model_tag, expected_rollbacks=expected_rollbacks
+        )
         orch.active_model = model_tag
         orch.model_version = version
         orch.semantic_cache.clear()
@@ -92,6 +94,7 @@ def create_app(
     def submit_training_job() -> tuple[str, bool]:
         if worker is None or jobs is None:
             raise RuntimeError("The Hugging Face training worker is not configured.")
+        promote = partial(promote_ollama_candidate, expected_rollbacks=mgr.total_rollbacks)
         active_model = mgr.get_active_model()
         if isinstance(active_model, str):
             train = partial(
@@ -104,7 +107,7 @@ def create_app(
             )
         else:
             train = worker.train_evaluate_and_package
-        return jobs.submit(train, promote_ollama_candidate)
+        return jobs.submit(train, promote)
 
     def generate_with_ollama(query: str, evidence: list, model: str) -> str:
         context = "\n\n".join(

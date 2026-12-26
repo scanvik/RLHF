@@ -70,10 +70,12 @@ class ModelServingManager:
         self,
         candidate_model: Any,
         new_version: Optional[int] = None,
+        expected_rollbacks: Optional[int] = None,
     ) -> int:
         """Atomically hot-swap active model with candidate model under exclusive write lock.
 
         Waits for all in-flight readers to complete before performing the reference swap.
+        Raises RuntimeError if expected_rollbacks is given and a rollback has happened since.
         """
         with self._lock:
             self._waiting_writers += 1
@@ -83,6 +85,8 @@ class ModelServingManager:
             self._writing = True
 
         try:
+            if expected_rollbacks is not None and self.total_rollbacks != expected_rollbacks:
+                raise RuntimeError("Serving was rolled back after this candidate was requested.")
             self.candidate_model = candidate_model
             self.active_model = candidate_model
             if new_version is not None:
