@@ -15,6 +15,7 @@ from uuid import uuid4
 import httpx
 
 from core.config import settings
+from curation.contamination import BenchmarkContaminationGuard
 from curation.orchestrator import DEFAULT_ANCHOR_BASELINE
 from evaluation.benchmark_suite import GoldenBenchmarkSuite
 from evaluation.statistical_gating import GateDecision, StatisticalReleaseGate
@@ -31,6 +32,10 @@ def _anchor_examples() -> list[tuple[str, str]]:
 def _read_web_examples(corpus_path: Path) -> list[tuple[str, str]]:
     if not corpus_path.exists():
         raise FileNotFoundError(f"No collected knowledge corpus exists at {corpus_path}.")
+    guard = BenchmarkContaminationGuard()
+    for case in GoldenBenchmarkSuite.load_default_suite().cases:
+        guard.add_benchmark_case(case)
+        guard.add_benchmark_text(case.reference_answer)
     examples = []
     with corpus_path.open(encoding="utf-8") as corpus_file:
         for line_number, line in enumerate(corpus_file, start=1):
@@ -64,6 +69,11 @@ def _read_web_examples(corpus_path: Path) -> list[tuple[str, str]]:
                     )
 
                 excerpt = text[:600]
+                contaminated, matched = guard.is_contaminated(f"{instruction} {answer} {excerpt}")
+                if contaminated:
+                    raise ValueError(
+                        f"Corpus record on line {line_number} overlaps the release benchmark: '{matched}'."
+                    )
                 normalized_answer = " ".join(answer.split()).casefold()
                 normalized_source = " ".join(text.split()).casefold()
                 if normalized_answer == normalized_source:
