@@ -225,6 +225,9 @@ class MiniGPT(nn.Module):
         idx = idx.to(self.device)
         self.eval()
 
+        # The cache cannot slide past the context window, so longer requests recompute it.
+        if idx.size(1) + max_new_tokens > self.config.block_size + 1:
+            use_cache = False
         kv_caches = [KVCache() for _ in range(self.config.n_layer)] if use_cache else None
 
         # Prefill prompt tokens
