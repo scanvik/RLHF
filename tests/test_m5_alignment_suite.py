@@ -155,10 +155,7 @@ class TestM5AlignmentSuite(unittest.TestCase):
             baseline_generate_fn=base_fn,
         )
 
-        self.assertIn(
-            report.gate_decision,
-            [GateDecision.PROCEED_DEPLOY, GateDecision.BLOCK_RELEASE],
-        )
+        self.assertEqual(report.gate_decision, GateDecision.PROCEED_DEPLOY)
 
     def test_benchmark_suite_pairwise_gating_trigger_rollback(self):
         """Verify AlignmentBenchmarkSuite issues TRIGGER_ROLLBACK when candidate outputs broken completions."""

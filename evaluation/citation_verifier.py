@@ -30,10 +30,14 @@ DEFAULT_STOPWORDS = {
 
 # Conversational boilerplate patterns that carry zero factual payload
 BOILERPLATE_PATTERNS = [
-    r"^(?:here is|below is|sure|certainly|in conclusion|to summarize|summary|note that)\b",
+    r"^(?:here is|below is)\b",
     r"^(?:i hope this helps|feel free to ask|let me know|thanks for asking)\b",
-    r"^(?:as mentioned|overall|in summary|firstly|secondly|finally)\b",
 ]
+# Discourse lead-ins that may precede a real factual claim; strip before checking boilerplate
+LEAD_IN_PATTERN = re.compile(
+    r"^(?:(?:sure|certainly|in conclusion|to summarize|summary|note that|"
+    r"as mentioned|overall|in summary|firstly|secondly|finally)\b[\s,:!.-]*)+"
+)
 
 
 @dataclass
@@ -134,8 +138,27 @@ class CitationVerifier:
         """Parse all inline citation markers from text into structured CitationTag objects."""
         tags: list[CitationTag] = []
 
-        # 1. Numeric ranges: [1-3], [2-4]
+        def _overlaps(start: int, end: int) -> bool:
+            return any(start < t.end_char and t.start_char < end for t in tags)
+
+        # 1. Markdown links first so [Title](https://...) isn't double-matched as bracketed text
+        for match in self.MARKDOWN_LINK_PATTERN.finditer(text):
+            title = match.group(1).strip()
+            url = match.group(2).strip()
+            tags.append(
+                CitationTag(
+                    raw_tag=match.group(0),
+                    tag_type="markdown_url",
+                    normalized_indices=[url, title],
+                    start_char=match.start(),
+                    end_char=match.end(),
+                )
+            )
+
+        # 2. Numeric ranges: [1-3], [2-4]
         for match in self.NUMERIC_RANGE_PATTERN.finditer(text):
+            if _overlaps(match.start(), match.end()):
+                continue
             start_num = int(match.group(1))
             end_num = int(match.group(2))
             if start_num <= end_num and end_num - start_num < 20:
@@ -150,15 +173,14 @@ class CitationVerifier:
                     )
                 )
 
-        # 2. Numeric single or comma lists: [1], [1, 2]
+        # 3. Numeric single or comma lists: [1], [1, 2]
         for match in self.NUMERIC_LIST_PATTERN.finditer(text):
-            raw = match.group(0)
-            if any(t.start_char == match.start() and t.end_char == match.end() for t in tags):
+            if _overlaps(match.start(), match.end()):
                 continue
             indices = [x.strip() for x in match.group(1).split(",")]
             tags.append(
                 CitationTag(
-                    raw_tag=raw,
+                    raw_tag=match.group(0),
                     tag_type="numeric",
                     normalized_indices=indices,
                     start_char=match.start(),
@@ -166,8 +188,10 @@ class CitationVerifier:
                 )
             )
 
-        # 3. Named sources: [Source 1], [Doc 2]
+        # 4. Named sources: [Source 1], [Doc 2]
         for match in self.NAMED_SOURCE_PATTERN.finditer(text):
+            if _overlaps(match.start(), match.end()):
+                continue
             tags.append(
                 CitationTag(
                     raw_tag=match.group(0),
@@ -178,15 +202,14 @@ class CitationVerifier:
                 )
             )
 
-        # 4. Author-Year in brackets: [Hu et al., 2021]
+        # 5. Author-Year in brackets: [Hu et al., 2021]
         for match in self.AUTHOR_YEAR_BRACKET.finditer(text):
-            raw = match.group(0)
-            if any(t.start_char == match.start() for t in tags):
+            if _overlaps(match.start(), match.end()):
                 continue
             author_tag = match.group(1).strip()
             tags.append(
                 CitationTag(
-                    raw_tag=raw,
+                    raw_tag=match.group(0),
                     tag_type="author_year",
                     normalized_indices=[author_tag],
                     start_char=match.start(),
@@ -194,29 +217,16 @@ class CitationVerifier:
                 )
             )
 
-        # 5. Author-Year in parentheses: (Vaswani et al., 2017)
+        # 6. Author-Year in parentheses: (Vaswani et al., 2017)
         for match in self.AUTHOR_YEAR_PAREN.finditer(text):
-            raw = match.group(0)
+            if _overlaps(match.start(), match.end()):
+                continue
             author_tag = match.group(1).strip()
             tags.append(
                 CitationTag(
-                    raw_tag=raw,
+                    raw_tag=match.group(0),
                     tag_type="author_year",
                     normalized_indices=[author_tag],
-                    start_char=match.start(),
-                    end_char=match.end(),
-                )
-            )
-
-        # 6. Markdown links: [Source](https://...)
-        for match in self.MARKDOWN_LINK_PATTERN.finditer(text):
-            title = match.group(1).strip()
-            url = match.group(2).strip()
-            tags.append(
-                CitationTag(
-                    raw_tag=match.group(0),
-                    tag_type="markdown_url",
-                    normalized_indices=[url, title],
                     start_char=match.start(),
                     end_char=match.end(),
                 )
@@ -227,7 +237,13 @@ class CitationVerifier:
 
     def split_sentences_safely(self, text: str) -> list[tuple[str, int, int]]:
         """Split text into sentences while protecting abbreviations and citations."""
-        masked = text
+        # Protect sentence punctuation inside URLs with 1-char placeholders so offsets stay exact
+        url_punct = {".": "\x00", "?": "\x01", "!": "\x02"}
+        masked = re.sub(
+            r"https?://[^\s\)]+",
+            lambda m: re.sub(r"[.?!](?=[^\s\)])", lambda p: url_punct[p.group(0)], m.group(0)),
+            text,
+        )
         placeholders = {}
         for idx, abbr in enumerate(self.ABBREVIATIONS):
             token = f"__ABBR_{idx}__"
@@ -236,13 +252,15 @@ class CitationVerifier:
             masked = pattern.sub(token, masked)
 
         sentence_spans = []
-        pattern = re.compile(r"([^.!?\n]+[.!?\n]*)", re.DOTALL)
+        # Keep decimal points (digit after '.') inside the same sentence
+        pattern = re.compile(r"((?:[^.!?\n]|\.(?=\d))+[.!?\n]*)", re.DOTALL)
         for match in pattern.finditer(masked):
             s_text = match.group(1).strip()
             if not s_text:
                 continue
             for token, abbr in placeholders.items():
                 s_text = s_text.replace(token, abbr)
+            s_text = s_text.replace("\x00", ".").replace("\x01", "?").replace("\x02", "!")
             sentence_spans.append((s_text, match.start(), match.end()))
 
         if not sentence_spans and text.strip():
@@ -252,7 +270,7 @@ class CitationVerifier:
 
     def is_factual_claim(self, clean_text: str) -> bool:
         """Classify if a sentence contains factual claims vs conversational pleasantries."""
-        norm = clean_text.strip().lower()
+        norm = LEAD_IN_PATTERN.sub("", clean_text.strip().lower()).strip()
         if len(norm) < 12:
             return False
         for pat in BOILERPLATE_PATTERNS:
@@ -313,17 +331,31 @@ class CitationVerifier:
         if not claim_tokens or not context_tokens:
             return False, 0.0
 
-        # Polarity & Negation contradiction detection
+        # Polarity & Negation contradiction detection against the closest context sentence
         claim_has_neg = any(
             t in self.NEGATION_MARKERS or t.endswith("n't") for t in claim_tokens
-        )
-        context_has_neg = any(
-            t in self.NEGATION_MARKERS or t.endswith("n't") for t in context_tokens
         )
 
         content_claim_tokens = [t for t in claim_tokens if t not in self.stopwords]
         if not content_claim_tokens:
             content_claim_tokens = claim_tokens
+
+        context_sentences = [
+            self.tokenize_words(s) for s, _, _ in self.split_sentences_safely(context)
+        ]
+        if context_sentences:
+            closest_sentence = max(
+                context_sentences,
+                key=lambda sent: sum(
+                    1 for t in content_claim_tokens
+                    if any(self._tokens_match(t, c) for c in sent)
+                ),
+            )
+            context_has_neg = any(
+                t in self.NEGATION_MARKERS or t.endswith("n't") for t in closest_sentence
+            )
+        else:
+            context_has_neg = False
 
         # Lexical containment with morphological prefix matching
         contained_hits = sum(
@@ -372,18 +404,17 @@ class CitationVerifier:
         claims = self.segment_claims(response)
         doc_map = reference_documents or {}
 
-        def get_context_for_citation(tag: CitationTag) -> str:
+        def _norm_key(raw: str) -> str:
+            return re.sub(r"\s+", " ", re.sub(r"[\[\(\]\)]", "", str(raw))).strip().lower()
+
+        normalized_doc_map = {_norm_key(k): v for k, v in doc_map.items()}
+
+        def lookup_doc(key: str) -> str:
             if not doc_map:
                 return ground_truth_context
-            for idx in tag.normalized_indices:
-                if idx in doc_map:
-                    return doc_map[idx]
-                clean_idx = re.sub(r"[\[\(\]\)]", "", idx).strip().lower()
-                for k, v in doc_map.items():
-                    k_clean = re.sub(r"[\[\(\]\)]", "", str(k)).strip().lower()
-                    if clean_idx == k_clean or clean_idx in k_clean or k_clean in clean_idx:
-                        return v
-            return ""
+            if key in doc_map:
+                return doc_map[key]
+            return normalized_doc_map.get(_norm_key(key), "")
 
         factual_claims = [c for c in claims if c.is_factual]
         total_citations_count = 0
@@ -405,24 +436,36 @@ class CitationVerifier:
             else:
                 unsupported_claims.append(claim.clean_claim)
 
-            # 2. ALCE Citation Precision & Recall
+            # 2. ALCE Citation Precision & Recall (validate each referenced index individually)
             if not claim.citations:
                 claim.supported_by_citations = False
             else:
                 has_supporting_citation = False
                 for cite in claim.citations:
-                    num_indices = len(cite.normalized_indices)
-                    total_citations_count += num_indices
-                    cite_context = get_context_for_citation(cite)
-                    is_cite_valid, _ = self.check_entailment(claim.clean_claim, cite_context)
-
-                    if is_cite_valid:
-                        valid_citations_count += num_indices
-                        has_supporting_citation = True
-                        claim.supporting_citations.extend(cite.normalized_indices)
+                    if cite.tag_type == "markdown_url":
+                        # Markdown link is a single citation whose lookup aliases are [url, title]
+                        items = [(cite.normalized_indices[0], cite.normalized_indices)]
+                    elif cite.tag_type == "named_source":
+                        items = [(idx, [idx, cite.raw_tag]) for idx in cite.normalized_indices]
                     else:
-                        hallucinated_citations.extend(cite.normalized_indices)
-                        claim.unsupported_citations.extend(cite.normalized_indices)
+                        items = [(idx, [idx]) for idx in cite.normalized_indices]
+
+                    for label, lookup_keys in items:
+                        total_citations_count += 1
+                        cite_context = ""
+                        for key in lookup_keys:
+                            cite_context = lookup_doc(key)
+                            if cite_context:
+                                break
+                        is_cite_valid, _ = self.check_entailment(claim.clean_claim, cite_context)
+
+                        if is_cite_valid:
+                            valid_citations_count += 1
+                            has_supporting_citation = True
+                            claim.supporting_citations.append(label)
+                        else:
+                            hallucinated_citations.append(label)
+                            claim.unsupported_citations.append(label)
 
                 claim.supported_by_citations = has_supporting_citation
                 if has_supporting_citation:

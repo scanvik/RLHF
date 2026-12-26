@@ -184,10 +184,17 @@ def compute_statistical_power(
         critical_value = float(stats.t.ppf(1.0 - alpha / 2.0, degrees_of_freedom))
 
         def two_sided_power(noncentrality: float) -> float:
-            return float(
-                stats.nct.cdf(-critical_value, degrees_of_freedom, noncentrality)
-                + stats.nct.sf(critical_value, degrees_of_freedom, noncentrality)
-            )
+            nc_sq = noncentrality * noncentrality
+            if nc_sq == 0.0:
+                return float(alpha)
+            if not math.isfinite(nc_sq):
+                return 1.0
+            # T ~ nct(df, nc) => T^2 ~ ncf(1, df, nc^2), avoiding nct.cdf(-cv) NaN underflow
+            p = float(stats.ncf.sf(critical_value * critical_value, 1, degrees_of_freedom, nc_sq))
+            if math.isfinite(p):
+                return p
+            upper = float(stats.nct.sf(critical_value, degrees_of_freedom, noncentrality))
+            return upper if math.isfinite(upper) else 1.0
 
         power = two_sided_power(target_delta / se)
         upper_effect = 1.0
@@ -315,8 +322,8 @@ def compute_wilcoxon_signed_rank(
         return 0.0, 1.0
 
     try:
-        # Wilcoxon test with Pratt zero method or Wilcoxon standard
-        res = stats.wilcoxon(deltas, zero_method="wilcox", alternative="two-sided")
+        # Filter near-zero float noise consistently with the non_zeros guard above
+        res = stats.wilcoxon(non_zeros, zero_method="wilcox", alternative="two-sided")
         return float(res.statistic), float(res.pvalue)
     except Exception as e:
         logger.warning(f"Wilcoxon computation fallback: {e}")
@@ -473,7 +480,14 @@ class StatisticalReleaseGate:
             if isinstance(s, bool) or not isinstance(s, (int, float)) or not math.isfinite(s) or s < 0.0 or s > 5.0
         ]
 
-        if missing_cand or missing_base or extra_cand or extra_base or invalid_cand or invalid_base:
+        invalid_inconsistency = (
+            isinstance(judge_inconsistency, bool)
+            or not isinstance(judge_inconsistency, (int, float))
+            or not math.isfinite(judge_inconsistency)
+            or judge_inconsistency < 0.0
+        )
+
+        if missing_cand or missing_base or extra_cand or extra_base or invalid_cand or invalid_base or invalid_inconsistency:
             if missing_cand:
                 violated_checks.append(f"Missing candidate evaluation scores for cases: {missing_cand}")
             if missing_base:
@@ -486,6 +500,8 @@ class StatisticalReleaseGate:
                 violated_checks.append(f"Invalid non-finite or out-of-range candidate scores for cases: {invalid_cand}")
             if invalid_base:
                 violated_checks.append(f"Invalid non-finite or out-of-range baseline scores for cases: {invalid_base}")
+            if invalid_inconsistency:
+                violated_checks.append(f"Invalid judge_inconsistency value: {judge_inconsistency}")
 
             overall_boot = compute_paired_bootstrap([0.0], [4.0], num_replicates=10, seed=self.random_seed)
             overall_hypo = HypothesisTestResult(0.0, 1.0, 0.0, 1.0, 0, 1, 0, 0, 1.0)
@@ -661,9 +677,22 @@ class StatisticalReleaseGate:
             )
 
         # 6. Autonomous Gating Decision Matrix
+        non_zero_deltas = [
+            c_val - b_val
+            for c_val, b_val in zip(cand_list, base_list, strict=True)
+            if abs(c_val - b_val) > 1e-6
+        ]
+        if non_zero_deltas:
+            ranks = stats.rankdata([abs(d) for d in non_zero_deltas])
+            neg_rank_sum = float(sum(r for r, d in zip(ranks, non_zero_deltas, strict=True) if d < 0.0))
+            pos_rank_sum = float(sum(r for r, d in zip(ranks, non_zero_deltas, strict=True) if d > 0.0))
+            wilcoxon_is_negative = neg_rank_sum > pos_rank_sum
+        else:
+            wilcoxon_is_negative = False
+
         is_stat_sig_regress = (
             overall_boot.ci_upper < 0.0
-            or (overall_hypo.wilcoxon_p < self.alpha and overall_boot.mean_delta < 0.0)
+            or (overall_hypo.wilcoxon_p < self.alpha and wilcoxon_is_negative)
             or (overall_hypo.mcnemar_p < self.alpha and overall_hypo.regressions > overall_hypo.improvements)
         )
         is_core_or_regr_violation = (
@@ -702,13 +731,9 @@ class StatisticalReleaseGate:
             and adv_mean >= self.pass_threshold
             and edge_delta >= self.edge_case_delta_threshold
             and power_metrics["adequate_power"]
-            and (
-                overall_boot.ci_lower > 0.0  # Statistically superior
-                or (
-                    overall_boot.ci_lower >= -self.parity_delta
-                    and overall_boot.mean_delta >= self.min_improvement_delta
-                )  # Non-inferior parity with minimum calibrated positive delta
-            )
+            and self.min_improvement_delta is not None
+            and overall_boot.mean_delta >= self.min_improvement_delta
+            and (overall_boot.ci_lower > 0.0 or overall_boot.ci_lower >= -self.parity_delta)
         ):
             decision = GateDecision.PROCEED_DEPLOY
             summary = (

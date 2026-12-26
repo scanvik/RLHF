@@ -19,7 +19,9 @@ import torch
 from loguru import logger
 
 from curation.replay_buffer import ExperienceReplayBuffer, ReplaySample
+from evaluation.benchmark_suite import GoldenBenchmarkSuite
 from evaluation.citation_verifier import CitationVerifier
+from evaluation.llm_judge import LLMJudge
 from evaluation.statistical_gating import GateDecision, StatisticalReleaseGate
 from orchestration.async_queue import AsyncEventQueue, TelemetryEvent
 from orchestration.coalescer import RequestCoalescer
@@ -44,7 +46,7 @@ class ContinualLearningOrchestrator:
         coalescer: Optional[RequestCoalescer] = None,
         event_queue: Optional[AsyncEventQueue] = None,
         replay_buffer: Optional[ExperienceReplayBuffer] = None,
-        benchmark_suite: Optional[AlignmentBenchmarkSuite] = None,
+        benchmark_suite: Optional[Union[AlignmentBenchmarkSuite, GoldenBenchmarkSuite]] = None,
         statistical_gate: Optional[StatisticalReleaseGate] = None,
         training_trigger_threshold: int = 5,
         citation_verifier: Optional[CitationVerifier] = None,
@@ -59,6 +61,7 @@ class ContinualLearningOrchestrator:
         self.event_queue = event_queue or AsyncEventQueue()
         self.replay_buffer = replay_buffer or ExperienceReplayBuffer(anchor_ratio=0.70)
         self.benchmark_suite = benchmark_suite or AlignmentBenchmarkSuite()
+        self._enforce_statistical_gate = statistical_gate is not None
         self.statistical_gate = statistical_gate or StatisticalReleaseGate()
         self.citation_verifier = citation_verifier or CitationVerifier()
 
@@ -318,6 +321,50 @@ class ContinualLearningOrchestrator:
 
         return False, "THRESHOLD_NOT_MET"
 
+    def _evaluate_with_statistical_gate(
+        self,
+        suite: GoldenBenchmarkSuite,
+        cand_fn: Callable[[str], str],
+        base_fn: Callable[[str], str],
+        judge: Optional[LLMJudge] = None,
+    ) -> Dict[str, Any]:
+        """Score candidate vs baseline across a GoldenBenchmarkSuite and apply statistical_gate."""
+        eval_judge = judge or LLMJudge(citation_verifier=self.citation_verifier)
+        candidate_scores: dict[str, float] = {}
+        baseline_scores: dict[str, float] = {}
+        kappas: list[float] = []
+        wins = 0.0
+
+        for case in suite.cases:
+            prompt = case.format_prompt()
+            cand_out = cand_fn(prompt)
+            base_out = base_fn(prompt)
+            pair_result = eval_judge.evaluate_benchmark_case(
+                case=case,
+                candidate_response=cand_out,
+                baseline_response=base_out,
+            )
+            candidate_scores[case.case_id] = pair_result.score_a
+            baseline_scores[case.case_id] = pair_result.score_b
+            kappas.append(pair_result.position_inconsistency)
+            if pair_result.winner == "A":
+                wins += 1.0
+            elif pair_result.winner == "TIE":
+                wins += 0.5
+
+        mean_kappa = (sum(kappas) / len(kappas)) if kappas else 0.0
+        gate_report = self.statistical_gate.evaluate_gate(
+            suite=suite,
+            candidate_scores=candidate_scores,
+            baseline_scores=baseline_scores,
+            judge_inconsistency=mean_kappa,
+        )
+        return {
+            "gate_decision": gate_report.decision.value,
+            "gate_report": gate_report.to_dict(),
+            "win_rate": (wins / len(suite.cases)) if suite.cases else 0.0,
+        }
+
     def execute_continual_learning_cycle(
         self,
         force: bool = False,
@@ -412,13 +459,30 @@ class ContinualLearningOrchestrator:
                 base_fn = lambda p: "Baseline response"
 
         try:
-            report_obj = self.benchmark_suite.evaluate_candidate(
-                candidate_name=f"Candidate-V{self.model_version + 1}",
-                candidate_generate_fn=cand_fn,
-                baseline_generate_fn=base_fn,
-            )
-            eval_report = report_obj.to_dict()
-            decision = eval_report.get("gate_decision", GateDecision.BLOCK_RELEASE.value)
+            if isinstance(self.benchmark_suite, GoldenBenchmarkSuite):
+                eval_report = self._evaluate_with_statistical_gate(
+                    suite=self.benchmark_suite,
+                    cand_fn=cand_fn,
+                    base_fn=base_fn,
+                )
+                decision = eval_report["gate_decision"]
+            else:
+                report_obj = self.benchmark_suite.evaluate_candidate(
+                    candidate_name=f"Candidate-V{self.model_version + 1}",
+                    candidate_generate_fn=cand_fn,
+                    baseline_generate_fn=base_fn,
+                )
+                eval_report = report_obj.to_dict()
+                decision = eval_report.get("gate_decision", GateDecision.BLOCK_RELEASE.value)
+                if self._enforce_statistical_gate and decision == GateDecision.PROCEED_DEPLOY.value:
+                    stat_eval = self._evaluate_with_statistical_gate(
+                        suite=GoldenBenchmarkSuite.load_default_suite(),
+                        cand_fn=cand_fn,
+                        base_fn=base_fn,
+                        judge=getattr(self.benchmark_suite, "llm_judge", None),
+                    )
+                    eval_report["gate_report"] = stat_eval["gate_report"]
+                    decision = stat_eval["gate_decision"]
         except Exception as e:
             logger.error(f"Candidate evaluation crashed (fail-closed): {e}")
             decision = GateDecision.BLOCK_RELEASE.value
@@ -449,16 +513,22 @@ class ContinualLearningOrchestrator:
             logger.info(f"ContinualLearningOrchestrator: {decision} -> Holding candidate; retaining current active model.")
             status = "REJECTED"
 
-        return {
+        result_payload = {
             "status": status,
             "reason": reason,
             "decision": decision,
             "model_version": self.model_version,
             "win_rate": eval_report.get("win_rate", 0.0),
             "format_compliance_rate": eval_report.get("format_compliance_rate", 0.0),
-            "verifiable_accuracy_rate": eval_report.get("verifiable_accuracy_rate", 0.0),
+            "verifiable_accuracy_rate": eval_report.get(
+                "reasoning_accuracy_rate",
+                eval_report.get("verifiable_accuracy_rate", 0.0),
+            ),
             "cycles_completed": self.training_cycles_completed,
         }
+        if "gate_report" in eval_report:
+            result_payload["gate_report"] = eval_report["gate_report"]
+        return result_payload
 
     def get_status(self) -> Dict[str, Any]:
         """Return comprehensive orchestrator state and telemetry diagnostics."""

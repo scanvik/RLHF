@@ -18,7 +18,7 @@ class RegressionResult:
     """Detailed evaluation report emitted by the anti-catastrophic forgetting gate."""
 
     passed: bool
-    status: Literal["PASS", "FAIL_FORGETTING", "FAIL_NO_LEARNING"]
+    status: Literal["PASS", "FAIL_FORGETTING", "FAIL_NO_LEARNING", "FAIL_INVALID_EVAL"]
     base_anchor_ppl: float
     adapted_anchor_ppl: float
     anchor_drift_pct: float
@@ -32,12 +32,18 @@ class RegressionResult:
         """Convert RegressionResult into Pydantic EvaluationReportSchema."""
         from core.schemas import EvaluationReportSchema
         decision = "APPROVED" if self.passed else "REJECTED"
+
+        def _ppl_to_acc(ppl: float) -> float:
+            if not math.isfinite(ppl) or ppl <= 0.0:
+                return 0.0
+            return float(max(0.0, min(1.0, 1.0 - (ppl / 100.0))))
+
         return EvaluationReportSchema(
             candidate_name=candidate_name,
             perplexity=float(self.adapted_domain_ppl),
             citation_faithfulness=1.0,
-            base_accuracy=float(max(0.0, min(1.0, 1.0 - (self.base_anchor_ppl / 100.0)))),
-            candidate_accuracy=float(max(0.0, min(1.0, 1.0 - (self.adapted_anchor_ppl / 100.0)))),
+            base_accuracy=_ppl_to_acc(self.base_anchor_ppl),
+            candidate_accuracy=_ppl_to_acc(self.adapted_anchor_ppl),
             regression_delta=float(self.anchor_drift_pct / 100.0),
             decision=decision,
             failure_reason="" if self.passed else self.summary,
@@ -99,11 +105,20 @@ class SFTRegressionEvaluator:
                 continue
 
             _, loss = model(x, targets=y)
-            if loss is not None and not torch.isnan(loss):
-                total_loss += loss.item()
-                steps += 1
+            if loss is None:
+                continue
+            if not torch.isfinite(loss):
+                logger.warning("SFTRegressionEvaluator: Non-finite loss encountered during evaluation.")
+                return float("inf")
+            total_loss += float(loss.item())
+            steps += 1
 
-        avg_loss = (total_loss / max(1, steps)) if steps > 0 else 4.0
+        if steps == 0:
+            logger.warning("SFTRegressionEvaluator: No valid completion batches evaluated.")
+            return float("inf")
+        avg_loss = total_loss / steps
+        if not math.isfinite(avg_loss):
+            return float("inf")
         return math.exp(min(avg_loss, 20.0))
 
     def evaluate_gate(
@@ -125,40 +140,59 @@ class SFTRegressionEvaluator:
             adapted_model, self.domain_eval_dataset
         )
 
-        # 3. Compute relative drift and gain percentages
-        # Positive drift means perplexity worsened on anchor
-        anchor_drift_pct = (
-            (adapted_anchor_ppl - base_anchor_ppl) / max(1e-6, base_anchor_ppl)
-        ) * 100.0
-
-        # Positive gain means perplexity improved (lowered) on domain
-        domain_gain_pct = (
-            (base_domain_ppl - adapted_domain_ppl) / max(1e-6, base_domain_ppl)
-        ) * 100.0
-
-        # 4. Gate decision logic
-        if anchor_drift_pct > self.drift_threshold_pct:
-            status = "FAIL_FORGETTING"
+        # 3. Fail closed if any perplexity is non-finite or non-positive
+        perplexities = (
+            base_anchor_ppl,
+            base_domain_ppl,
+            adapted_anchor_ppl,
+            adapted_domain_ppl,
+        )
+        if not all(math.isfinite(v) and v > 0.0 for v in perplexities):
+            anchor_drift_pct = float("inf")
+            domain_gain_pct = float("-inf")
+            status = "FAIL_INVALID_EVAL"
             passed = False
             summary = (
-                f"Catastrophic forgetting detected: Anchor PPL drifted by "
-                f"+{anchor_drift_pct:.2f}% (Threshold: +{self.drift_threshold_pct:.1f}%). "
-                f"Adapter weights must be rolled back."
-            )
-        elif domain_gain_pct <= 0.0:
-            status = "FAIL_NO_LEARNING"
-            passed = False
-            summary = (
-                f"Underfitting detected: Domain PPL changed by {domain_gain_pct:.2f}% "
-                f"(expected > 0.0% improvement). No significant domain knowledge assimilated."
+                "Invalid or non-finite perplexity detected during evaluation "
+                f"(base_anchor={base_anchor_ppl}, adapted_anchor={adapted_anchor_ppl}, "
+                f"base_domain={base_domain_ppl}, adapted_domain={adapted_domain_ppl}). "
+                "Failing closed."
             )
         else:
-            status = "PASS"
-            passed = True
-            summary = (
-                f"Release approved: Domain knowledge improved by +{domain_gain_pct:.2f}%, "
-                f"and anchor capability drift is within safe bounds (+{anchor_drift_pct:.2f}%)."
-            )
+            # Compute relative drift and gain percentages
+            # Positive drift means perplexity worsened on anchor
+            anchor_drift_pct = (
+                (adapted_anchor_ppl - base_anchor_ppl) / max(1e-6, base_anchor_ppl)
+            ) * 100.0
+
+            # Positive gain means perplexity improved (lowered) on domain
+            domain_gain_pct = (
+                (base_domain_ppl - adapted_domain_ppl) / max(1e-6, base_domain_ppl)
+            ) * 100.0
+
+            # 4. Gate decision logic
+            if anchor_drift_pct > self.drift_threshold_pct:
+                status = "FAIL_FORGETTING"
+                passed = False
+                summary = (
+                    f"Catastrophic forgetting detected: Anchor PPL drifted by "
+                    f"+{anchor_drift_pct:.2f}% (Threshold: +{self.drift_threshold_pct:.1f}%). "
+                    f"Adapter weights must be rolled back."
+                )
+            elif domain_gain_pct <= 0.0:
+                status = "FAIL_NO_LEARNING"
+                passed = False
+                summary = (
+                    f"Underfitting detected: Domain PPL changed by {domain_gain_pct:.2f}% "
+                    f"(expected > 0.0% improvement). No significant domain knowledge assimilated."
+                )
+            else:
+                status = "PASS"
+                passed = True
+                summary = (
+                    f"Release approved: Domain knowledge improved by +{domain_gain_pct:.2f}%, "
+                    f"and anchor capability drift is within safe bounds (+{anchor_drift_pct:.2f}%)."
+                )
 
         result = RegressionResult(
             passed=passed,

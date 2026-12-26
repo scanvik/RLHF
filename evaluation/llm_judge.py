@@ -119,8 +119,18 @@ class LLMJudge:
             citation_verifier: Optional CitationVerifier instance for factual entailment.
         """
         self.model_fn = model_fn
-        self.weights = weights or dict(self.DEFAULT_WEIGHTS)
+        self.weights = dict(weights) if weights is not None else dict(self.DEFAULT_WEIGHTS)
+        required_keys = set(self.DEFAULT_WEIGHTS)
+        if set(self.weights) != required_keys:
+            raise ValueError(f"weights must define exactly {sorted(required_keys)}.")
+        if any(
+            isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0.0
+            for v in self.weights.values()
+        ):
+            raise ValueError("weights must be finite non-negative numbers.")
         total_w = sum(self.weights.values())
+        if total_w <= 0.0 or not math.isfinite(total_w):
+            raise ValueError("weights must sum to a finite positive value.")
         if abs(total_w - 1.0) > 1e-4:
             # Normalize weights to sum strictly to 1.0
             self.weights = {k: v / total_w for k, v in self.weights.items()}
@@ -157,6 +167,19 @@ class LLMJudge:
             return 1.0
         return float(math.exp(-self.len_lambda * (r_l - self.len_tau)))
 
+    @staticmethod
+    def _clamp_score(value: Any, default: float = 3.0) -> float:
+        """Clamp a numeric score to [1.0, 5.0], falling back on non-finite or invalid values."""
+        if isinstance(value, bool):
+            return default
+        try:
+            num = float(value)
+        except (TypeError, ValueError):
+            return default
+        if not math.isfinite(num):
+            return default
+        return max(1.0, min(5.0, num))
+
     def compute_composite_score(
         self,
         accuracy: float,
@@ -166,6 +189,9 @@ class LLMJudge:
         length_penalty: float = 1.0,
     ) -> tuple[float, float]:
         """Compute convex composite raw score and length-calibrated score in [1.0, 5.0]."""
+        inputs = (accuracy, faithfulness, clarity, conciseness, length_penalty)
+        if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in inputs):
+            raise ValueError("Rubric scores and length_penalty must be finite numeric values.")
         raw = (
             self.weights["accuracy"] * accuracy
             + self.weights["faithfulness"] * faithfulness
@@ -274,18 +300,12 @@ class LLMJudge:
                     json_text = brace_match.group(0)
 
             data = json.loads(json_text)
-            acc = float(data.get("accuracy", 3.0))
-            fai = float(data.get("faithfulness", 3.0))
-            cla = float(data.get("clarity", 3.0))
-            con = float(data.get("conciseness", 3.0))
+            acc = self._clamp_score(data.get("accuracy", 3.0))
+            fai = self._clamp_score(data.get("faithfulness", 3.0))
+            cla = self._clamp_score(data.get("clarity", 3.0))
+            con = self._clamp_score(data.get("conciseness", 3.0))
             rat = str(data.get("rationale", ""))
-            return (
-                max(1.0, min(5.0, acc)),
-                max(1.0, min(5.0, fai)),
-                max(1.0, min(5.0, cla)),
-                max(1.0, min(5.0, con)),
-                rat,
-            )
+            return acc, fai, cla, con, rat
         except Exception:
             pass
 
@@ -297,10 +317,7 @@ class LLMJudge:
                 pat2 = rf'{dim}\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)'
                 m = re.search(pat2, output, re.IGNORECASE)
             if m:
-                try:
-                    return max(1.0, min(5.0, float(m.group(1))))
-                except ValueError:
-                    return 3.0
+                return self._clamp_score(m.group(1))
             return 3.0
 
         acc = _find_val("accuracy")
@@ -327,16 +344,16 @@ class LLMJudge:
             c1 = data.get("candidate_1", {})
             c2 = data.get("candidate_2", {})
             s1 = (
-                max(1.0, min(5.0, float(c1.get("accuracy", 3.0)))),
-                max(1.0, min(5.0, float(c1.get("faithfulness", 3.0)))),
-                max(1.0, min(5.0, float(c1.get("clarity", 3.0)))),
-                max(1.0, min(5.0, float(c1.get("conciseness", 3.0)))),
+                self._clamp_score(c1.get("accuracy", 3.0)),
+                self._clamp_score(c1.get("faithfulness", 3.0)),
+                self._clamp_score(c1.get("clarity", 3.0)),
+                self._clamp_score(c1.get("conciseness", 3.0)),
             )
             s2 = (
-                max(1.0, min(5.0, float(c2.get("accuracy", 3.0)))),
-                max(1.0, min(5.0, float(c2.get("faithfulness", 3.0)))),
-                max(1.0, min(5.0, float(c2.get("clarity", 3.0)))),
-                max(1.0, min(5.0, float(c2.get("conciseness", 3.0)))),
+                self._clamp_score(c2.get("accuracy", 3.0)),
+                self._clamp_score(c2.get("faithfulness", 3.0)),
+                self._clamp_score(c2.get("clarity", 3.0)),
+                self._clamp_score(c2.get("conciseness", 3.0)),
             )
             return s1, s2, str(data.get("rationale", ""))
         except Exception:
@@ -527,6 +544,57 @@ class LLMJudge:
             mode="model",
         )
 
+    def evaluate_heuristic_pair(
+        self,
+        prompt: str,
+        response_a: str,
+        response_b: str,
+        golden_reference: str = "",
+        context: str = "",
+        required_keywords: Optional[list[str]] = None,
+    ) -> PairwiseJudgeResult:
+        """Deterministically compare two responses using the analytical heuristic engine."""
+        score_a_obj = self.evaluate_heuristic_single(
+            prompt=prompt,
+            response=response_a,
+            golden_reference=golden_reference,
+            context=context,
+            required_keywords=required_keywords,
+        )
+        score_b_obj = self.evaluate_heuristic_single(
+            prompt=prompt,
+            response=response_b,
+            golden_reference=golden_reference,
+            context=context,
+            required_keywords=required_keywords,
+        )
+
+        s_a = score_a_obj.calibrated_score
+        s_b = score_b_obj.calibrated_score
+        delta = s_a - s_b
+
+        if delta > self.tie_margin:
+            winner = "A"
+        elif delta < -self.tie_margin:
+            winner = "B"
+        else:
+            winner = "TIE"
+
+        return PairwiseJudgeResult(
+            winner=winner,
+            score_a=s_a,
+            score_b=s_b,
+            score_delta=delta,
+            position_inconsistency=0.0,
+            pass1_winner=winner,
+            pass2_winner=winner,
+            score_a_pass1=s_a,
+            score_a_pass2=s_a,
+            score_b_pass1=s_b,
+            score_b_pass2=s_b,
+            rationale=f"Heuristic comparison: A={s_a:.3f}, B={s_b:.3f}, Delta={delta:.3f}",
+        )
+
     def evaluate_pair(
         self,
         prompt: str,
@@ -537,52 +605,19 @@ class LLMJudge:
         required_keywords: Optional[list[str]] = None,
     ) -> PairwiseJudgeResult:
         """Perform symmetric two-pass position-swap pairwise evaluation between A and B."""
+        if self.model_fn is None:
+            return self.evaluate_heuristic_pair(
+                prompt=prompt,
+                response_a=response_a,
+                response_b=response_b,
+                golden_reference=golden_reference,
+                context=context,
+                required_keywords=required_keywords,
+            )
+
         # Calculate individual length penalties
         len_pen_a = self.compute_length_penalty(response_a, golden_reference)
         len_pen_b = self.compute_length_penalty(response_b, golden_reference)
-
-        if self.model_fn is None:
-            # Deterministic heuristic engine evaluates both candidates symmetrically
-            score_a_obj = self.evaluate_heuristic_single(
-                prompt=prompt,
-                response=response_a,
-                golden_reference=golden_reference,
-                context=context,
-                required_keywords=required_keywords,
-            )
-            score_b_obj = self.evaluate_heuristic_single(
-                prompt=prompt,
-                response=response_b,
-                golden_reference=golden_reference,
-                context=context,
-                required_keywords=required_keywords,
-            )
-
-            s_a = score_a_obj.calibrated_score
-            s_b = score_b_obj.calibrated_score
-            delta = s_a - s_b
-
-            if delta > self.tie_margin:
-                winner = "A"
-            elif delta < -self.tie_margin:
-                winner = "B"
-            else:
-                winner = "TIE"
-
-            return PairwiseJudgeResult(
-                winner=winner,
-                score_a=s_a,
-                score_b=s_b,
-                score_delta=delta,
-                position_inconsistency=0.0,
-                pass1_winner=winner,
-                pass2_winner=winner,
-                score_a_pass1=s_a,
-                score_a_pass2=s_a,
-                score_b_pass1=s_b,
-                score_b_pass2=s_b,
-                rationale=f"Heuristic comparison: A={s_a:.3f}, B={s_b:.3f}, Delta={delta:.3f}",
-            )
 
         # Pass 1: Order (A, B) -> Candidate 1 = A, Candidate 2 = B
         prompt_pass1 = self.format_pairwise_prompt(
@@ -599,7 +634,7 @@ class LLMJudge:
             )
         except Exception as e:
             logger.warning(f"Pass 1 model invocation failed ({e}). Falling back to heuristic.")
-            return self.evaluate_pair(
+            return self.evaluate_heuristic_pair(
                 prompt=prompt,
                 response_a=response_a,
                 response_b=response_b,
@@ -627,7 +662,7 @@ class LLMJudge:
             )
         except Exception as e:
             logger.warning(f"Pass 2 model invocation failed ({e}). Falling back to heuristic.")
-            return self.evaluate_pair(
+            return self.evaluate_heuristic_pair(
                 prompt=prompt,
                 response_a=response_a,
                 response_b=response_b,
