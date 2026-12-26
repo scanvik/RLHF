@@ -367,6 +367,7 @@ class HuggingFaceLoRAWorker:
                 tokenize=True,
                 add_generation_prompt=True,
                 return_tensors="pt",
+                return_dict=False,  # transformers 5 returns a BatchEncoding by default
             ).to(next(model.parameters()).device)
             with torch.inference_mode():
                 output = model.generate(
