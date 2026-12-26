@@ -30,10 +30,14 @@ DEFAULT_STOPWORDS = {
 
 # Conversational boilerplate patterns that carry zero factual payload
 BOILERPLATE_PATTERNS = [
-    r"^(?:here is|below is|sure|certainly|in conclusion|to summarize|summary|note that)\b",
+    r"^(?:here is|below is)\b",
     r"^(?:i hope this helps|feel free to ask|let me know|thanks for asking)\b",
-    r"^(?:as mentioned|overall|in summary|firstly|secondly|finally)\b",
 ]
+# Openers that can introduce a factual claim, so only the rest of the sentence is judged
+LEAD_IN_PATTERN = re.compile(
+    r"^(?:sure|certainly|in conclusion|to summarize|summary|note that|as mentioned|overall"
+    r"|in summary|firstly|secondly|finally)\b[\s,:!.-]*"
+)
 
 
 @dataclass
@@ -236,7 +240,8 @@ class CitationVerifier:
             masked = pattern.sub(token, masked)
 
         sentence_spans = []
-        pattern = re.compile(r"([^.!?\n]+[.!?\n]*)", re.DOTALL)
+        # A dot followed by a digit is a decimal point, not the end of a sentence.
+        pattern = re.compile(r"((?:[^.!?\n]|\.(?=\d))+[.!?\n]*)", re.DOTALL)
         for match in pattern.finditer(masked):
             s_text = match.group(1).strip()
             if not s_text:
@@ -252,7 +257,7 @@ class CitationVerifier:
 
     def is_factual_claim(self, clean_text: str) -> bool:
         """Classify if a sentence contains factual claims vs conversational pleasantries."""
-        norm = clean_text.strip().lower()
+        norm = LEAD_IN_PATTERN.sub("", clean_text.strip().lower())
         if len(norm) < 12:
             return False
         for pat in BOILERPLATE_PATTERNS:
@@ -317,13 +322,21 @@ class CitationVerifier:
         claim_has_neg = any(
             t in self.NEGATION_MARKERS or t.endswith("n't") for t in claim_tokens
         )
-        context_has_neg = any(
-            t in self.NEGATION_MARKERS or t.endswith("n't") for t in context_tokens
-        )
 
         content_claim_tokens = [t for t in claim_tokens if t not in self.stopwords]
         if not content_claim_tokens:
             content_claim_tokens = claim_tokens
+
+        # Compare polarity with the closest source sentence: a "not" elsewhere is unrelated.
+        closest_sentence = max(
+            (self.tokenize_words(s) for s, _, _ in self.split_sentences_safely(context)),
+            key=lambda sentence: sum(
+                any(self._tokens_match(t, c) for c in sentence) for t in content_claim_tokens
+            ),
+        )
+        context_has_neg = any(
+            t in self.NEGATION_MARKERS or t.endswith("n't") for t in closest_sentence
+        )
 
         # Lexical containment with morphological prefix matching
         contained_hits = sum(

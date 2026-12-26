@@ -191,6 +191,28 @@ class TestM4CitationVerifier(unittest.TestCase):
         self.assertEqual(metrics_grounded.citation_precision, 1.0)
         self.assertEqual(metrics_grounded.citation_recall, 1.0)
 
+    def test_negation_elsewhere_in_source_does_not_reject_claim(self):
+        """Verify polarity is compared with the closest source sentence only."""
+        context = "DPO removes the separate reward model. It does not need PPO rollouts."
+        self.assertTrue(self.verifier.check_entailment("DPO removes the separate reward model.", context)[0])
+        self.assertFalse(
+            self.verifier.check_entailment("DPO does not remove the separate reward model.", context)[0]
+        )
+
+    def test_decimal_does_not_split_sentence(self):
+        """Verify a cited sentence with a decimal number is kept whole."""
+        source = "The accuracy was 0.95 on the test set."
+        metrics = self.verifier.verify_response("The accuracy was 0.95 on the test set [1].", source, {"1": source})
+        self.assertEqual(metrics.total_sentences, 1)
+        self.assertEqual(metrics.citation_recall, 1.0)
+
+    def test_lead_in_does_not_hide_factual_claim(self):
+        """Verify a claim after 'In summary' or 'Sure' is still checked."""
+        for text in ("In summary, give children 500 mg every hour.", "Sure, the moon is made of green cheese."):
+            with self.subTest(text=text):
+                metrics = self.verifier.verify_response(text, "The dose for children is 5 mg per day.")
+                self.assertEqual(metrics.factual_sentences, 1)
+                self.assertEqual(metrics.faithfulness_score, 0.0)
 
 
 if __name__ == "__main__":
