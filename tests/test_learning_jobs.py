@@ -8,7 +8,12 @@ from unittest.mock import patch
 
 from apps.learning_jobs import LearningJobManager
 from evaluation.benchmark_suite import GoldenBenchmarkSuite, GoldenTestCase
-from training.m3_sft.hf_worker import HuggingFaceLoRAWorker, _anchor_examples, _read_web_examples
+from training.m3_sft.hf_worker import (
+    HuggingFaceLoRAWorker,
+    _anchor_examples,
+    _mix_examples,
+    _read_web_examples,
+)
 
 
 class TestLearningJobs(unittest.TestCase):
@@ -211,3 +216,11 @@ class TestLearningJobs(unittest.TestCase):
             HuggingFaceLoRAWorker._case_score(case, supported),
             HuggingFaceLoRAWorker._case_score(case, stuffed),
         )
+
+    def test_mix_uses_every_web_example_at_70_30(self):
+        for web_count in (1, 5, 10, 37, 100):
+            web = [f"web-{n}" for n in range(web_count)]
+            pairs = _mix_examples(["a", "b", "c"], web)
+            picked = [pair for pair in pairs if pair.startswith("web-")]
+            self.assertEqual(set(picked), set(web))
+            self.assertEqual(len(picked) * 10, len(pairs) * 3)

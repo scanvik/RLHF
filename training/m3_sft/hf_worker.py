@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import time
+from itertools import cycle
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -26,6 +27,15 @@ def _anchor_examples() -> list[tuple[str, str]]:
         user, assistant = sample.split("\nAssistant: ", maxsplit=1)
         examples.append((user.removeprefix("User: "), assistant))
     return examples
+
+
+def _mix_examples(anchor: list, web: list) -> list:
+    """Interleave 7 anchor and 3 web examples per 10, using every example at least once."""
+    anchors, webs = cycle(anchor), cycle(web)
+    return [
+        next(anchors) if index % 10 < 7 else next(webs)
+        for index in range(max(len(anchor), len(web)) * 10)
+    ]
 
 
 def _read_web_examples(corpus_path: Path) -> list[tuple[str, str]]:
@@ -203,12 +213,7 @@ class HuggingFaceLoRAWorker:
                 "labels": labels,
                 "attention_mask": attention_mask,
             }
-        anchor = _anchor_examples()
-        anchor = _anchor_examples()
-        pairs = [
-            (anchor[index % len(anchor)] if index % 10 < 7 else web[index % len(web)])
-            for index in range(max(len(anchor), len(web)) * 10)
-        ]
+        pairs = _mix_examples(_anchor_examples(), web)
         dataset = CompletionDataset(pairs)
         model = AutoModelForCausalLM.from_pretrained(
             self.base_model,
