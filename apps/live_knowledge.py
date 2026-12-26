@@ -45,11 +45,16 @@ class LiveKnowledgeService:
         if not self.corpus_path.exists():
             return
         loaded = 0
-        with self.corpus_path.open(encoding="utf-8") as corpus_file:
-            for line in corpus_file:
+        line = "\n"
+        with self.corpus_path.open(encoding="utf-8", errors="replace") as corpus_file:
+            for line_number, line in enumerate(corpus_file, start=1):
                 if not line.strip():
                     continue
-                item = json.loads(line)
+                try:
+                    item = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    logger.warning(f"Skipping corrupt line {line_number} of {self.corpus_path}: {exc}")
+                    continue
                 document = RetrievalDocument(
                     doc_id=item["sha256_hash"],
                     text=item["text"],
@@ -67,6 +72,10 @@ class LiveKnowledgeService:
                 self.retriever.add_document(document)
                 self.replay_buffer.add_web_data([item["text"]])
                 loaded += 1
+        if not line.endswith("\n"):
+            # An interrupted write left no newline; the next record must not join that line.
+            with self.corpus_path.open("a", encoding="utf-8") as corpus_file:
+                corpus_file.write("\n")
         logger.info(f"Loaded {loaded} persistent knowledge documents from {self.corpus_path}")
 
     async def collect_and_index(self, query: str, max_results: int = 5) -> dict:
