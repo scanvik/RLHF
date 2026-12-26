@@ -264,6 +264,25 @@ class TestM6Orchestrator(unittest.TestCase):
         self.assertIn("event_queue", status)
         self.assertIn("replay_buffer", status)
 
+    def test_semantic_cache_misses_when_a_meaningful_word_differs(self):
+        """Verify near-identical text with a different meaning is not served from cache."""
+        pairs = [
+            ("Is it safe to take ibuprofen with alcohol after surgery?",
+             "Is it unsafe to take ibuprofen with alcohol after surgery?"),
+            ("How do I enable two-factor authentication on my GitHub organization account?",
+             "How do I disable two-factor authentication on my GitHub organization account?"),
+            ("What was the population of France in the year 1990 according to the census?",
+             "What was the population of France in the year 1991 according to the census?"),
+            ("Does LoRA update the base weights during the backward pass of training?",
+             "Does LoRA not update the base weights during the backward pass of training?"),
+        ]
+        for cached, asked in pairs:
+            with self.subTest(asked=asked):
+                cache = SemanticCache()
+                cache.put(cached, "cached response")
+                self.assertIsNone(cache.lookup(asked))
+                self.assertIsNotNone(cache.lookup(cached.lower().rstrip("?")))
+
 
 if __name__ == "__main__":
     unittest.main()

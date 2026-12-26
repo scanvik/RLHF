@@ -19,6 +19,15 @@ class SemanticCacheEntry:
     hit_count: int = 0
 
 
+# Words that can differ between two phrasings of the same question.
+FILLER_WORDS = {"a", "an", "the", "in", "for", "of"}
+
+
+def _content_words(query: str) -> list[str]:
+    words = [word.strip(".,;:?!\"'()") for word in query.lower().split()]
+    return [word for word in words if word and word not in FILLER_WORDS]
+
+
 class SemanticCache:
     """Thread-safe L1 response cache using cosine similarity over query vectors."""
 
@@ -73,8 +82,16 @@ class SemanticCache:
                     self.total_misses += 1
                     return None
 
+            # The hash embedder scores "safe" and "unsafe" as near-identical, so the
+            # words that carry the meaning must match before similarity is used.
+            words = _content_words(query)
+            candidates = [e for e in self.entries if _content_words(e.query) == words]
+            if not candidates:
+                self.total_misses += 1
+                return None
+
             q_vec = self._get_embedding(query)
-            cached_matrix = torch.stack([e.embedding for e in self.entries])
+            cached_matrix = torch.stack([e.embedding for e in candidates])
             similarities = torch.matmul(cached_matrix, q_vec)
 
             best_idx = int(torch.argmax(similarities).item())
@@ -82,7 +99,7 @@ class SemanticCache:
 
             if best_sim >= self.similarity_threshold:
                 self.total_hits += 1
-                entry = self.entries[best_idx]
+                entry = candidates[best_idx]
                 entry.hit_count += 1
                 return entry.response, best_sim, dict(entry.metadata)
 
