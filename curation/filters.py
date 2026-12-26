@@ -37,6 +37,7 @@ class C4QualityFilter:
         max_words: int = 100_000,
         max_line_repetition_rate: float = 0.20,
         max_char_repetition_rate: float = 0.15,
+        max_word_ngram_repetition_rate: float = 0.30,
         min_stopword_density: float = 0.10,
         min_terminal_punct_ratio: float = 0.70,
     ):
@@ -44,6 +45,7 @@ class C4QualityFilter:
         self.max_words = max_words
         self.max_line_repetition_rate = max_line_repetition_rate
         self.max_char_repetition_rate = max_char_repetition_rate
+        self.max_word_ngram_repetition_rate = max_word_ngram_repetition_rate
         self.min_stopword_density = min_stopword_density
         self.min_terminal_punct_ratio = min_terminal_punct_ratio
 
@@ -79,16 +81,28 @@ class C4QualityFilter:
                 "line_repetition_rate": line_rep_rate,
             }
 
-        # 3. Stopword Density (filters SEO spam and keyword stuffing)
-        stopword_count = sum(1 for w in words if w in COMMON_STOPWORDS)
-        stopword_density = stopword_count / float(word_count)
+        # Partition prose lines from structured markdown headings, italic subtitles, and list items
+        raw_lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
+        prose_lines = [
+            line
+            for line in raw_lines
+            if not line.startswith("#")
+            and not (len(line) >= 2 and line.startswith("*") and line.endswith("*"))
+            and not re.match(r"^[-*]\s+", line)
+        ]
+
+        # 3. Stopword Density (measure over prose when present so structured metadata bullets don't penalize valid docs)
+        prose_words = re.findall(r"\b\w+\b", " ".join(prose_lines).lower()) if prose_lines else []
+        density_words = prose_words if len(prose_words) >= 15 else words
+        stopword_count = sum(1 for w in density_words if w in COMMON_STOPWORDS)
+        stopword_density = stopword_count / float(len(density_words))
         if stopword_density < self.min_stopword_density:
             return False, f"LOW_STOPWORD_DENSITY ({stopword_density:.3f} < {self.min_stopword_density})", {
                 "word_count": word_count,
                 "stopword_density": stopword_density,
             }
 
-        # 4. Character / N-gram Repetition Rate (detects generator loops / corrupted dumps)
+        # 4. Character & Word N-gram Repetition Rate (detects generator loops / corrupted dumps)
         char_rep_rate = self._compute_char_ngram_repetition(cleaned)
         if char_rep_rate > self.max_char_repetition_rate:
             return False, f"EXCESSIVE_CHAR_REPETITION ({char_rep_rate:.3f} > {self.max_char_repetition_rate})", {
@@ -96,17 +110,19 @@ class C4QualityFilter:
                 "char_repetition_rate": char_rep_rate,
             }
 
-        # 5. Terminal Punctuation Ratio (detects broken sentences / truncated scraping)
-        lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
-        sentences = [
-            line
-            for line in lines
-            if not line.startswith("#")
-            and not re.match(r"[-*]\s+\*\*[^*]+\*\*:", line)
-        ]
-        if sentences:
-            punct_count = sum(1 for s in sentences if s[-1] in VALID_TERMINAL_PUNCTUATION)
-            punct_ratio = punct_count / float(len(sentences))
+        word_ngram_rep_rate = self._compute_word_ngram_repetition(words)
+        if word_ngram_rep_rate > self.max_word_ngram_repetition_rate:
+            return False, (
+                f"EXCESSIVE_NGRAM_REPETITION ({word_ngram_rep_rate:.3f} > {self.max_word_ngram_repetition_rate})"
+            ), {
+                "word_count": word_count,
+                "word_ngram_repetition_rate": word_ngram_rep_rate,
+            }
+
+        # 5. Terminal Punctuation Ratio (skip markdown headings, italic subtitles, and list items)
+        if prose_lines:
+            punct_count = sum(1 for s in prose_lines if s[-1] in VALID_TERMINAL_PUNCTUATION)
+            punct_ratio = punct_count / float(len(prose_lines))
             if punct_ratio < self.min_terminal_punct_ratio:
                 return False, f"LOW_TERMINAL_PUNCTUATION ({punct_ratio:.3f} < {self.min_terminal_punct_ratio})", {
                     "word_count": word_count,
@@ -120,9 +136,18 @@ class C4QualityFilter:
             "line_repetition_rate": line_rep_rate,
             "stopword_density": stopword_density,
             "char_repetition_rate": char_rep_rate,
+            "word_ngram_repetition_rate": word_ngram_rep_rate,
             "terminal_punct_ratio": punct_ratio,
         }
         return True, "PASSED", metrics
+
+    @staticmethod
+    def _compute_word_ngram_repetition(words: list[str], n: int = 4) -> float:
+        """Compute fraction of duplicate word n-grams to catch multi-word generator loops."""
+        if len(words) < n:
+            return 0.0
+        ngrams = [tuple(words[i : i + n]) for i in range(len(words) - n + 1)]
+        return 1.0 - (len(set(ngrams)) / float(len(ngrams)))
 
     def _compute_char_ngram_repetition(self, text: str, n: int = 4) -> float:
         """Measure whether one character n-gram dominates the normalized text."""

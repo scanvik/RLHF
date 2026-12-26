@@ -24,10 +24,16 @@ class CurationPipeline:
         self._seen_exact_hashes: set[str] = set()
 
     def process_document(
-        self, doc: ScrapedDocumentSchema
+        self,
+        doc: ScrapedDocumentSchema,
+        defer_lsh_indexing: bool = False,
     ) -> tuple[bool, Optional[CleanedDocumentSchema], str]:
         """Process a single scraped document through the complete quality and deduplication DAG.
-        
+
+        When defer_lsh_indexing is True, documents are still checked against previously indexed
+        hashes/LSH entries, but indexing is deferred to index_canonical() so downstream
+        ClusterDeduplicator can elect the highest-quality document from intra-batch clusters.
+
         Returns:
             (is_accepted: bool, cleaned_doc: Optional[CleanedDocumentSchema], reason: str)
         """
@@ -53,15 +59,15 @@ class CurationPipeline:
         if is_contam:
             return False, None, f"BENCHMARK_CONTAMINATION: '{leaked_ngram}'"
 
-        # 4. MinHash LSH Fuzzy Deduplication
+        # 4. MinHash LSH Fuzzy Deduplication against already-indexed corpus
         signature = self.minhash_lsh.compute_signature(content)
         is_dup, sim, match_id = self.minhash_lsh.is_duplicate(signature)
         if is_dup:
             return False, None, f"NEAR_DUPLICATE_LSH (sim={sim:.3f} >= {self.minhash_lsh.threshold}, match='{match_id}')"
 
-        # Document is pristine: Index and return CleanedDocumentSchema
-        self._seen_exact_hashes.add(doc.sha256_hash)
-        self.minhash_lsh.index(doc.url, signature)
+        if not defer_lsh_indexing:
+            self._seen_exact_hashes.add(doc.sha256_hash)
+            self.minhash_lsh.index(doc.url, signature)
 
         cleaned_doc = CleanedDocumentSchema(
             url=doc.url,
@@ -74,11 +80,22 @@ class CurationPipeline:
         )
         return True, cleaned_doc, "ACCEPTED"
 
+    def index_canonical(self, docs: list[CleanedDocumentSchema]) -> None:
+        """Commit elected canonical documents into the exact-hash and MinHash LSH indices."""
+        for doc in docs:
+            if doc.sha256_hash:
+                self._seen_exact_hashes.add(doc.sha256_hash)
+            signature = doc.minhash_signature or self.minhash_lsh.compute_signature(doc.clean_text)
+            self.minhash_lsh.index(doc.url, signature)
+
     def process_batch(
-        self, docs: list[ScrapedDocumentSchema]
+        self,
+        docs: list[ScrapedDocumentSchema],
+        defer_lsh_indexing: bool = False,
     ) -> tuple[list[CleanedDocumentSchema], dict]:
         """Process a batch of scraped documents, returning accepted documents and audit stats."""
         accepted: list[CleanedDocumentSchema] = []
+        batch_hashes: set[str] = set()
         stats: dict[str, int] = {
             "total_input": len(docs),
             "accepted": 0,
@@ -89,9 +106,18 @@ class CurationPipeline:
         }
 
         for doc in docs:
-            ok, cleaned_doc, reason = self.process_document(doc)
+            if not doc.sha256_hash:
+                doc.compute_hash()
+            if defer_lsh_indexing and doc.sha256_hash in batch_hashes:
+                stats["rejected_exact_duplicate"] += 1
+                continue
+
+            ok, cleaned_doc, reason = self.process_document(
+                doc, defer_lsh_indexing=defer_lsh_indexing
+            )
             if ok and cleaned_doc:
                 accepted.append(cleaned_doc)
+                batch_hashes.add(cleaned_doc.sha256_hash)
                 stats["accepted"] += 1
             else:
                 if "EXACT_DUPLICATE" in reason:

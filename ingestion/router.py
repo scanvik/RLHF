@@ -31,20 +31,21 @@ class QueryIntent(str, Enum):
     GENERAL_WEB = "general_web"
 
 
-# Intent heuristic keyword and regex patterns
+# Intent heuristic keyword and regex patterns (ordered by match priority)
 INTENT_PATTERNS: dict[QueryIntent, list[str]] = {
-    QueryIntent.MAP_GEOSPATIAL: [
-        r"\b(coordinates|latitude|longitude|lat\s*lon|map\s+of|osm|overpass|nominatim)\b",
-        r"\b(location\s+of|where\s+is|address\s+of|near|border\s+between|distance\s+between)\b",
-        r"\b(boundaries|poi|points\s+of\s+interest|topological|subway\s+route|highway)\b",
-        r"\b(capital\s+of|city\s+of|monument\s+in|mount\s+|river\s+)\b",
-    ],
     QueryIntent.ACADEMIC_RESEARCH: [
         r"\b(arxiv|paper|theorem|proof|lemma|corollary|mathematical\s+derivation)\b",
         r"\b(direct\s+preference\s+optimization|group\s+relative\s+policy\s+optimization)\b",
         r"\b(transformer\s+architecture|attention\s+mechanism|backpropagation|gradient\s+descent)\b",
         r"\b(loss\s+function|convergence\s+rate|empirical\s+evaluation|ablation\s+study)\b",
         r"\b(pre-training|post-training|dpo|grpo|rlhf|kv-cache|flashattention)\b",
+    ],
+    QueryIntent.MAP_GEOSPATIAL: [
+        r"\b(coordinates|latitude|longitude|lat\s*lon|map\s+of|osm|overpass|nominatim)\b",
+        r"\b(location\s+of|where\s+is|address\s+of|border\s+between|distance\s+between)\b",
+        r"(?<!-)\bnear(?!-)\b",
+        r"\b(boundaries|poi|points\s+of\s+interest|topographic|topological\s+map|subway\s+route|highway)\b",
+        r"\b(capital\s+of|city\s+of|monument\s+in|mount\s+|river\s+)\b",
     ],
     QueryIntent.TECHNICAL_DOCS: [
         r"\b(pytorch|python|cuda|torchrun|distributed|huggingface|transformers\s+lib)\b",

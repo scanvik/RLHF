@@ -48,6 +48,12 @@ class PromoteModelRequest(BaseModel):
     )
 
 
+class ReviewKnowledgeRequest(BaseModel):
+    sha256_hash: str = Field(..., min_length=1, description="SHA-256 hash identifying the collected corpus record")
+    instruction: str = Field(..., min_length=1, description="Reviewed user instruction for SFT supervision")
+    answer: str = Field(..., min_length=1, description="Reviewed grounded assistant answer for SFT supervision")
+
+
 def create_app(
     orchestrator: ContinualLearningOrchestrator | None = None,
     serving_manager: ModelServingManager | None = None,
@@ -104,7 +110,14 @@ def create_app(
             )
         else:
             train = worker.train_evaluate_and_package
-        return jobs.submit(train, promote_ollama_candidate)
+        rollback_epoch = mgr.get_stats()["total_rollbacks"]
+
+        def promote_if_current(model_tag: str) -> int | None:
+            if mgr.get_stats()["total_rollbacks"] != rollback_epoch:
+                return None
+            return promote_ollama_candidate(model_tag)
+
+        return jobs.submit(train, promote_if_current)
 
     def generate_with_ollama(query: str, evidence: list, model: str) -> str:
         context = "\n\n".join(
@@ -159,14 +172,49 @@ def create_app(
     async def get_system_status():
         orch_status = orch.get_status()
         serving_stats = mgr.get_stats()
+        supervision_fn = getattr(knowledge, "get_supervision_stats", None) if knowledge is not None else None
         return {
             "orchestrator": orch_status,
             "serving_manager": serving_stats,
             "model_version": mgr.model_version,
             "knowledge": knowledge.replay_buffer.get_stats() if knowledge is not None else None,
+            "supervision": supervision_fn() if callable(supervision_fn) else None,
             "learning_job_id": jobs.active_job_id() if jobs is not None else None,
             "active_model": mgr.get_active_model(),
         }
+
+    @app.get("/knowledge/records")
+    async def list_knowledge_records(status: str | None = None):
+        if knowledge is None or not hasattr(knowledge, "list_corpus_records"):
+            raise HTTPException(status_code=503, detail="Live knowledge corpus is not configured.")
+        try:
+            records = await run_in_threadpool(knowledge.list_corpus_records, status=status)
+            stats = await run_in_threadpool(knowledge.get_supervision_stats)
+            return {"records": records, "supervision": stats}
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+
+    @app.post("/knowledge/review")
+    async def review_knowledge_record(req: ReviewKnowledgeRequest):
+        if knowledge is None or not hasattr(knowledge, "review_record"):
+            raise HTTPException(status_code=503, detail="Live knowledge corpus is not configured.")
+        try:
+            updated = await run_in_threadpool(
+                knowledge.review_record,
+                req.sha256_hash,
+                req.instruction,
+                req.answer,
+            )
+            stats = await run_in_threadpool(knowledge.get_supervision_stats)
+            return {
+                "status": "REVIEWED",
+                "record": updated,
+                "supervision": stats,
+            }
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e)) from e
+        except ValueError as e:
+            raise HTTPException(status_code=422, detail=str(e)) from e
 
     @app.post("/query", response_model=QueryResponse)
     async def process_user_query(req: QueryRequest):

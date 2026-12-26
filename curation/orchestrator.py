@@ -76,8 +76,10 @@ class ContinualDataOrchestrator:
         intent, scraped_docs = await self.router.route_and_fetch(query, max_results=max_scraped)
         logger.info(f"Phase 2.1: Ingested {len(scraped_docs)} documents with intent '{intent.value}'")
 
-        # 2. C4 Quality & Contamination Filtering (Phase 2.2)
-        cleaned_docs, filter_stats = self.curation.process_batch(scraped_docs)
+        # 2. C4 Quality & Contamination Filtering (Phase 2.2) — defer LSH indexing so Phase 2.3 can elect canonicals
+        cleaned_docs, filter_stats = self.curation.process_batch(
+            scraped_docs, defer_lsh_indexing=True
+        )
         logger.info(f"Phase 2.2: {len(cleaned_docs)}/{len(scraped_docs)} passed quality & contamination gates")
 
         # 3. MinHash LSH Candidate Discovery & Graph Cluster Resolution (Phase 2.3)
@@ -91,6 +93,7 @@ class ContinualDataOrchestrator:
                     candidate_pairs.append((cleaned_docs[i].url, cleaned_docs[j].url))
 
         canonical_docs, cluster_metrics = self.cluster_dedup.deduplicate(cleaned_docs, candidate_pairs)
+        self.curation.index_canonical(canonical_docs)
         logger.info(f"Phase 2.3: {len(canonical_docs)} canonical documents retained after cluster deduplication")
 
         # 4. Experience Replay Buffer & Binary Serialization (Phase 2.4)
@@ -145,7 +148,9 @@ class ContinualDataOrchestrator:
 
         # 1. Ingest, curate, and deduplicate
         intent, scraped_docs = await self.router.route_and_fetch(query, max_results=max_scraped)
-        cleaned_docs, filter_stats = self.curation.process_batch(scraped_docs)
+        cleaned_docs, filter_stats = self.curation.process_batch(
+            scraped_docs, defer_lsh_indexing=True
+        )
 
         candidate_pairs = []
         for i in range(len(cleaned_docs)):
@@ -157,6 +162,7 @@ class ContinualDataOrchestrator:
                     candidate_pairs.append((cleaned_docs[i].url, cleaned_docs[j].url))
 
         canonical_docs, cluster_metrics = self.cluster_dedup.deduplicate(cleaned_docs, candidate_pairs)
+        self.curation.index_canonical(canonical_docs)
 
         # 2. Build or reuse tokenizer
         if tokenizer is None:

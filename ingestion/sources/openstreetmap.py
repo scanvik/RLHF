@@ -69,9 +69,32 @@ class OpenStreetMapSource(BaseIngestionSource):
             osm_id = place.get("osm_id", "")
             address = place.get("address", {})
 
-            # Build structured Markdown spatial document
+            # Query Overpass for nearby POIs within small delta box (0.01 deg ≈ 1.1 km)
+            pois = await self._fetch_overpass_pois(client, lat, lon)
+
+            # Build structured Markdown spatial document with a grounded prose summary
+            location_parts = [
+                address.get("city") or address.get("town"),
+                address.get("state") or address.get("region"),
+                address.get("country"),
+            ]
+            region_text = ", ".join(part for part in location_parts if part)
+            summary_sentence = (
+                f"{display_name} is a mapped {place_type} in the {category} category located at "
+                f"latitude {lat:.6f} and longitude {lon:.6f}."
+            )
+            details_bits = [f"Its OpenStreetMap identifier is {osm_type}/{osm_id}"]
+            if region_text:
+                details_bits.append(f"within {region_text}")
+            if pois:
+                details_bits.append(f"with {len(pois)} nearby points of interest recorded in this area")
+            detail_sentence = " ".join(details_bits) + "."
+
             lines = [
                 f"# Geospatial Entity: {display_name}",
+                "",
+                "## Summary",
+                f"{summary_sentence} {detail_sentence}",
                 "",
                 "## Geographic Coordinates & Boundary",
                 f"- **Latitude / Longitude**: ({lat:.6f}, {lon:.6f})",
@@ -93,8 +116,6 @@ class OpenStreetMapSource(BaseIngestionSource):
                     f"- Postcode: {address.get('postcode', 'N/A')}",
                 ])
 
-            # Query Overpass for nearby POIs within small delta box (0.01 deg ≈ 1.1 km)
-            pois = await self._fetch_overpass_pois(client, lat, lon)
             if pois:
                 lines.extend([
                     "",
