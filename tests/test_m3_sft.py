@@ -633,7 +633,6 @@ class TestM3SFTDataPipeline(unittest.TestCase):
     def test_regression_result_to_evaluation_report_schema(self):
         """Verify RegressionResult exports to core.schemas.EvaluationReportSchema."""
         from core.schemas import EvaluationReportSchema
-        from training.m3_sft.evaluator import RegressionResult
 
         reg_res = RegressionResult(
             passed=True,

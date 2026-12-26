@@ -2,8 +2,11 @@
 
 import hashlib
 from datetime import datetime, timezone
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from pydantic import BaseModel, Field, HttpUrl, field_validator
+
+if TYPE_CHECKING:
+    from training.m3_sft.prompt import ChatMessage, InstructionExample
 
 
 class UserQuerySchema(BaseModel):

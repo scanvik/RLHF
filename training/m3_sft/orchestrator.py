@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Union
+from typing import TYPE_CHECKING, Optional, Union
 import copy
 import torch
 from loguru import logger
@@ -24,6 +24,9 @@ from training.m3_sft.lora import (
 )
 from training.m3_sft.trainer import SFTConfig, TrainMetrics, SFTTrainer
 from training.m3_sft.evaluator import RegressionResult, SFTRegressionEvaluator
+
+if TYPE_CHECKING:
+    from core.schemas import CleanedDocumentSchema
 
 
 @dataclass

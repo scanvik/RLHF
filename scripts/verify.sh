@@ -9,6 +9,6 @@ if ! command -v uv >/dev/null 2>&1; then
     exit 1
 fi
 
-uv sync --extra dev
-uv run ruff check --select E9 .
+uv sync
+uv run ruff check --select E9,F63,F7,F82,F811,B .
 uv run pytest -q

@@ -1,7 +1,7 @@
 """Dataset and batch collation for Supervised Fine-Tuning with completion-only loss masking."""
 
 from dataclasses import dataclass
-from typing import Optional, Union
+from typing import TYPE_CHECKING, Optional, Union
 import random
 import numpy as np
 import torch
@@ -10,6 +10,9 @@ from loguru import logger
 
 from training.m1_bigram.tokenizer import CharTokenizer
 from training.m3_sft.prompt import ChatMessage, InstructionExample, ChatMLFormatter
+
+if TYPE_CHECKING:
+    from core.schemas import CleanedDocumentSchema
 
 
 @dataclass
@@ -128,7 +131,7 @@ class CompletionMaskCollator:
         padded_targets = []
         padded_masks = []
 
-        for inp, tgt, msk in zip(batch_inputs, batch_targets, batch_masks):
+        for inp, tgt, msk in zip(batch_inputs, batch_targets, batch_masks, strict=True):
             cur_len = len(inp)
             pad_len = max_len - cur_len
             if pad_len > 0:

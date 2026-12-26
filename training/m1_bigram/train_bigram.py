@@ -44,14 +44,14 @@ No more talking on't; let it be done: away, away!
 def compute_statistical_bigram_entropy(data_indices: list[int], vocab_size: int) -> float:
     """Compute empirical cross-entropy of statistical counting-based bigram MLE."""
     counts = torch.zeros((vocab_size, vocab_size), dtype=torch.float32)
-    for ch1, ch2 in zip(data_indices[:-1], data_indices[1:]):
+    for ch1, ch2 in zip(data_indices[:-1], data_indices[1:], strict=True):
         counts[ch1, ch2] += 1
 
     # Add-1 Laplace smoothing to prevent log(0)
     probs = (counts + 1e-8) / (counts + 1e-8).sum(dim=1, keepdim=True)
 
     nll = 0.0
-    for ch1, ch2 in zip(data_indices[:-1], data_indices[1:]):
+    for ch1, ch2 in zip(data_indices[:-1], data_indices[1:], strict=True):
         nll += -torch.log(probs[ch1, ch2]).item()
 
     return nll / (len(data_indices) - 1)

@@ -54,7 +54,7 @@ An end-to-end, closed-loop system prototype for **autonomous continual post-trai
 curl -LsSf https://astral.sh/uv/install.sh | sh
 
 # Synchronize all runtime and development dependencies
-uv sync --extra dev
+uv sync
 ```
 
 ### 2. Run Verification Pipeline
@@ -176,16 +176,17 @@ autonomous-learning-llm/
 │   ├── schemas.py              # Strict Pydantic V2 data contracts
 │   └── ollama_client.py        # Robust asynchronous Ollama client
 ├── ingestion/                  # Multi-source web crawling & DOM extraction
-│   ├── scraper.py              # Trafilatura HTML cleaner & density parser
+│   ├── router.py               # Intent-based multi-source ingestion router
+│   ├── sources/                # ArXiv, Wikipedia, OSM, DuckDuckGo, Trafilatura crawler
 │   └── provenance.py           # SHA-256 content-addressable manifest logger
 ├── curation/                   # Text deduplication, quality scoring, replay buffer
-│   ├── minhash.py              # MinHash LSH near-duplicate index
-│   ├── quality_filter.py       # Heuristic language & stopword density filters
+│   ├── minhash_lsh.py          # MinHash LSH near-duplicate index
+│   ├── filters.py              # Heuristic language & stopword density filters
 │   └── replay_buffer.py        # 70% Anchor / 30% Web stratified experience replay
 ├── retrieval/                  # Hybrid evidence retrieval subsystem
 │   ├── bm25.py                 # Okapi BM25 sparse keyword index
-│   ├── embeddings.py           # Dense semantic similarity encoder
-│   └── hybrid_search.py        # Reciprocal Rank Fusion (RRF) rank combiner
+│   ├── dense.py                # Dense vector similarity index
+│   └── hybrid.py               # Reciprocal Rank Fusion (RRF) rank combiner
 ├── training/                   # Model architectures & training algorithms
 │   ├── m1_autograd/            # Reverse-mode automatic differentiation DAG engine
 │   ├── m1_transformer/         # MiniGPT causal autoregressive decoder

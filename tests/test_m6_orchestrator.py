@@ -62,7 +62,7 @@ class TestM6Orchestrator(unittest.TestCase):
         coalescer = RequestCoalescer(debounce_window_seconds=0.5, similarity_threshold=0.80)
 
         # 10 bursty incoming queries regarding the exact same breaking topic
-        for i in range(10):
+        for _ in range(10):
             coalescer.add_query("Quantum computing entanglement breakthrough 2026")
 
         # Drain before window expires (not forced) -> should be empty

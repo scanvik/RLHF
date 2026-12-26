@@ -17,7 +17,7 @@ echo "✅ [M0 Bootstrap] uv version: $(uv --version)"
 
 # 2. Sync Python virtual environment with uv
 echo "📦 [M0 Bootstrap] Synchronizing Python environment from pyproject.toml..."
-uv sync --extra dev
+uv sync
 
 # 3. Check / Install Ollama
 if ! command -v ollama &> /dev/null; then
@@ -67,7 +67,7 @@ fi
 if command -v cloudflared &> /dev/null; then
     echo "✅ [M0 Bootstrap] cloudflared is ready: $(cloudflared --version | head -n 1)"
 else
-    echo "ℹ️ [M0 Bootstrap] cloudflared not found. Install via 'scripts/install_cloudflared.sh' or apt/brew when ready."
+    echo "ℹ️ [M0 Bootstrap] cloudflared not found. Install via brew/apt (see scripts/run_tunnel.sh) when ready."
 fi
 
 # 7. Run M0 Test Suite

@@ -43,7 +43,7 @@ def train_mlp(epochs: int = 50, learning_rate: float = 0.05) -> tuple[MLP, list[
         predictions = [model(x) for x in xs]
 
         # 2. Compute Mean Squared Error (MSE) loss
-        losses = [(p - y) ** 2 for p, y in zip(predictions, ys)]
+        losses = [(p - y) ** 2 for p, y in zip(predictions, ys, strict=True)]
         total_loss = sum(losses) * (1.0 / len(xs))
 
         # 3. Zero gradients
@@ -61,7 +61,7 @@ def train_mlp(epochs: int = 50, learning_rate: float = 0.05) -> tuple[MLP, list[
 
         if epoch % 10 == 0 or epoch == epochs - 1:
             # Calculate classification accuracy
-            correct = sum((1 if (p.data > 0) == (y > 0) else 0) for p, y in zip(predictions, ys))
+            correct = sum((1 if (p.data > 0) == (y > 0) else 0) for p, y in zip(predictions, ys, strict=True))
             acc = (correct / len(ys)) * 100.0
             print(f"Epoch {epoch:02d} | Loss: {loss_val:.6f} | Accuracy: {acc:.1f}%")
 

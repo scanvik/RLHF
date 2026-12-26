@@ -65,7 +65,7 @@ class MinHashLSH:
 
         # MinHash vector: min_s ((a_i * s + b_i) mod p)
         signature = []
-        for a, b in zip(self.a_coeffs, self.b_coeffs):
+        for a, b in zip(self.a_coeffs, self.b_coeffs, strict=True):
             min_val = min(((a * h + b) % MERSENNE_PRIME) for h in shingle_hashes)
             signature.append(min_val)
 
@@ -76,7 +76,7 @@ class MinHashLSH:
         """Estimate Jaccard similarity between two MinHash signatures."""
         if len(sig_a) != len(sig_b) or not sig_a:
             return 0.0
-        matches = sum(1 for a, b in zip(sig_a, sig_b) if a == b)
+        matches = sum(1 for a, b in zip(sig_a, sig_b, strict=True) if a == b)
         return matches / float(len(sig_a))
 
     def _hash_band(self, band_slice: list[int]) -> int:

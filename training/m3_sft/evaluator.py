@@ -1,7 +1,7 @@
 """Anti-Catastrophic Forgetting Evaluator and Automated Qualification Gate."""
 
 from dataclasses import dataclass
-from typing import Literal, Optional, Union
+from typing import TYPE_CHECKING, Literal, Optional, Union
 import math
 import torch
 import torch.nn as nn
@@ -11,6 +11,9 @@ from loguru import logger
 from core.hardware import get_device_strategy
 from training.m1_bigram.tokenizer import CharTokenizer
 from training.m3_sft.dataset import CompletionMaskCollator, HarmonizedSFTDataset
+
+if TYPE_CHECKING:
+    from core.schemas import EvaluationReportSchema
 
 
 @dataclass

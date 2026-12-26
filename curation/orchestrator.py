@@ -6,7 +6,7 @@ into a single turnkey, production-grade post-training data pipeline.
 """
 
 from pathlib import Path
-from typing import Optional, Union
+from typing import TYPE_CHECKING, Optional, Union
 from loguru import logger
 
 from core.schemas import CleanedDocumentSchema, ScrapedDocumentSchema
@@ -16,6 +16,9 @@ from curation.replay_buffer import ExperienceReplayBuffer
 from ingestion.provenance import ProvenanceLogger
 from ingestion.router import IngestionRouter, QueryIntent
 from training.m1_bigram.tokenizer import CharTokenizer
+
+if TYPE_CHECKING:
+    from training.m1_transformer.model import MiniGPT
 
 # Default golden anchor conversational demonstrations for baseline distribution stability
 DEFAULT_ANCHOR_BASELINE = [

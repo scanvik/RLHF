@@ -22,7 +22,7 @@ class MLP(nn.Module):
         self.dropout = nn.Dropout(config.dropout)
 
         # Flag for GPT-2 residual projection variance scaling (1 / sqrt(2 * L))
-        setattr(self.c_proj, "NANOGPT_SCALE_INIT", True)
+        self.c_proj.NANOGPT_SCALE_INIT = True
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = self.c_fc(x)
@@ -45,7 +45,7 @@ class TransformerBlock(nn.Module):
             dropout=config.dropout,
         )
         # Flag MHA output projection for residual variance scaling
-        setattr(self.attn.out_proj, "NANOGPT_SCALE_INIT", True)
+        self.attn.out_proj.NANOGPT_SCALE_INIT = True
 
         self.ln_2 = nn.LayerNorm(config.d_model)
         self.mlp = MLP(config)
@@ -102,7 +102,7 @@ class MiniGPT(nn.Module):
         """Apply Gaussian initialization with residual projection scaling."""
         if isinstance(module, nn.Linear):
             std = 0.02
-            if hasattr(module, "NANOGPT_SCALE_INIT") and getattr(module, "NANOGPT_SCALE_INIT"):
+            if getattr(module, "NANOGPT_SCALE_INIT", False):
                 std *= (2 * self.config.n_layer) ** -0.5
             torch.nn.init.normal_(module.weight, mean=0.0, std=std)
             if module.bias is not None:
@@ -191,7 +191,7 @@ class MiniGPT(nn.Module):
         decay_params = []
         nodecay_params = []
 
-        for name, param in self.named_parameters():
+        for param in self.parameters():
             if not param.requires_grad:
                 continue
             if param.dim() >= 2:
@@ -234,11 +234,13 @@ class MiniGPT(nn.Module):
         else:
             curr_idx = idx
 
+        idx_next: Optional[torch.Tensor] = None
         for step in range(max_new_tokens):
             if use_cache:
                 if step == 0:
                     logits_step = logits[:, -1, :]
                 else:
+                    assert idx_next is not None
                     logits_step, _ = self(idx_next, kv_caches=kv_caches)
                     logits_step = logits_step[:, -1, :]
             else:

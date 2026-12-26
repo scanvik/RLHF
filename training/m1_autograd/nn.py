@@ -38,7 +38,7 @@ class Neuron(Module):
             raise ValueError(f"Expected {len(self.w)} inputs, got {len(x_vals)}")
 
         # w * x + b
-        act = sum((wi * xi for wi, xi in zip(self.w, x_vals)), self.b)
+        act = sum((wi * xi for wi, xi in zip(self.w, x_vals, strict=True)), self.b)
 
         if self.activation == "relu":
             return act.relu()

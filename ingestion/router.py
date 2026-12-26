@@ -176,7 +176,7 @@ class IngestionRouter:
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
         merged: dict[QueryIntent, list[ScrapedDocumentSchema]] = {}
-        for intent, res in zip(intents, results):
+        for intent, res in zip(intents, results, strict=True):
             if isinstance(res, Exception):
                 logger.error(f"Multi-fetch error for intent {intent}: {res}")
                 merged[intent] = []

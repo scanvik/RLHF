@@ -265,7 +265,7 @@ def compute_paired_bootstrap(
     if n == 0 or len(base_scores) != n:
         raise ValueError(f"Score arrays must be non-empty and equal length ({n} vs {len(base_scores)})")
 
-    deltas = [c - b for c, b in zip(cand_scores, base_scores)]
+    deltas = [c - b for c, b in zip(cand_scores, base_scores, strict=True)]
     mean_delta = sum(deltas) / n
 
     rng = random.Random(seed)
@@ -307,7 +307,7 @@ def compute_wilcoxon_signed_rank(
     Returns:
         (wilcoxon_stat, p_value)
     """
-    deltas = [c - b for c, b in zip(cand_scores, base_scores)]
+    deltas = [c - b for c, b in zip(cand_scores, base_scores, strict=True)]
     non_zeros = [d for d in deltas if abs(d) > 1e-6]
 
     if not non_zeros:
@@ -343,7 +343,7 @@ def compute_mcnemar_discordance(
     tied_passes = 0   # both >= tau
     tied_fails = 0    # both < tau
 
-    for c, b in zip(cand_scores, base_scores):
+    for c, b in zip(cand_scores, base_scores, strict=True):
         c_pass = c >= tau_pass
         b_pass = b >= tau_pass
         if c_pass and not b_pass:

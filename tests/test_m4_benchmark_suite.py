@@ -180,7 +180,7 @@ class TestM4BenchmarkSuite(unittest.TestCase):
             loaded_suite = GoldenBenchmarkSuite.load_from_json(exported_path)
             self.assertEqual(len(loaded_suite), len(self.suite))
 
-            for orig, loaded in zip(self.suite, loaded_suite):
+            for orig, loaded in zip(self.suite, loaded_suite, strict=True):
                 self.assertEqual(orig.case_id, loaded.case_id)
                 self.assertEqual(orig.question, loaded.question)
                 self.assertEqual(orig.reference_answer, loaded.reference_answer)

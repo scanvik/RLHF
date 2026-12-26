@@ -113,7 +113,7 @@ class ClusterDeduplicator:
         multi_doc_clusters = 0
         pruned_count = 0
 
-        for root, cluster_urls in components.items():
+        for cluster_urls in components.values():
             if len(cluster_urls) == 1:
                 # Singleton document: retain directly
                 canonical_docs.append(doc_map[cluster_urls[0]])

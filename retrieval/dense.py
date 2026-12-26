@@ -154,7 +154,7 @@ class DenseEmbeddingIndex:
         top_scores, top_indices = torch.topk(scores, k=k, largest=True)
 
         results = []
-        for rank, (score_val, idx_val) in enumerate(zip(top_scores.tolist(), top_indices.tolist()), start=1):
+        for rank, (score_val, idx_val) in enumerate(zip(top_scores.tolist(), top_indices.tolist(), strict=True), start=1):
             doc_id = self.doc_ids[idx_val]
             doc = self.documents[doc_id]
             results.append(

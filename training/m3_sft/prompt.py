@@ -1,8 +1,11 @@
 """ChatML conversation formatting, instruction schemas, and delimiter mechanics."""
 
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 import re
+
+if TYPE_CHECKING:
+    from core.schemas import ChatMessageSchema, TrainingSampleSchema
 
 
 @dataclass
