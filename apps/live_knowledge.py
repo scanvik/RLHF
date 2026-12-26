@@ -70,11 +70,12 @@ class LiveKnowledgeService:
         logger.info(f"Loaded {loaded} persistent knowledge documents from {self.corpus_path}")
 
     async def collect_and_index(self, query: str, max_results: int = 5) -> dict:
+        # Fetch outside the lock, so that one slow site does not hold up every other query.
+        intent, scraped_docs = await self.router.route_and_fetch(
+            query,
+            max_results=max_results,
+        )
         async with self._lock:
-            intent, scraped_docs = await self.router.route_and_fetch(
-                query,
-                max_results=max_results,
-            )
             if not scraped_docs:
                 return {
                     "intent": intent.value,
