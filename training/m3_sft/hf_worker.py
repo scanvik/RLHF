@@ -10,6 +10,7 @@ import subprocess
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 from uuid import uuid4
 
 import httpx
@@ -94,7 +95,15 @@ class HuggingFaceLoRAWorker:
         self.base_model = base_model or os.getenv(
             "HF_BASE_MODEL", "Qwen/Qwen2.5-0.5B-Instruct"
         )
-        self.ollama_url = (ollama_url or settings.OLLAMA_BASE_URL).rstrip("/")
+        raw_ollama_url = (ollama_url or settings.OLLAMA_BASE_URL).strip().rstrip("/")
+        parsed_ollama = urlparse(raw_ollama_url)
+        if (
+            parsed_ollama.scheme not in ("http", "https")
+            or not parsed_ollama.hostname
+            or any(c.isspace() or ord(c) < 32 for c in raw_ollama_url)
+        ):
+            raise ValueError(f"Invalid ollama_url: {raw_ollama_url!r}")
+        self.ollama_url = raw_ollama_url
 
     def train_evaluate_and_package(
         self, baseline_model: str | None = None
@@ -214,6 +223,7 @@ class HuggingFaceLoRAWorker:
             self.base_model,
             torch_dtype=torch.float32,
             low_cpu_mem_usage=True,
+            use_safetensors=True,
         )
         model = get_peft_model(
             model,
@@ -290,13 +300,17 @@ class HuggingFaceLoRAWorker:
         model.save_pretrained(merged_dir, safe_serialization=True)
         tokenizer.save_pretrained(merged_dir)
         model_tag = f"rlhf-candidate-{int(time.time())}-{uuid4().hex[:6]}"
+        merged_resolved = str(merged_dir.resolve())
+        if any(c in merged_resolved for c in ("\r", "\n", "\x00", '"')):
+            raise ValueError(f"Unsafe characters in merged model directory path: {merged_resolved!r}")
         modelfile = run_dir / "Modelfile"
-        modelfile.write_text(f"FROM {merged_dir.resolve()}\n", encoding="utf-8")
+        modelfile.write_text("FROM ./merged\n", encoding="utf-8")
         ollama = shutil.which("ollama")
         if ollama is None:
             raise RuntimeError("Ollama CLI was not found; candidate remains saved but undeployed.")
         subprocess.run(
-            [ollama, "create", model_tag, "-f", str(modelfile)],
+            [ollama, "create", model_tag, "-f", modelfile.name],
+            cwd=str(run_dir.resolve()),
             check=True,
             capture_output=True,
             text=True,

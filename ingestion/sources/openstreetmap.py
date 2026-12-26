@@ -1,6 +1,7 @@
 """OpenStreetMap geospatial and map knowledge ingestion engine."""
 
 import json
+import re
 from typing import Optional
 import httpx
 from loguru import logger
@@ -11,6 +12,9 @@ from ingestion.sources.base import BaseIngestionSource
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 OVERPASS_URL = "https://overpass-api.de/api/interpreter"
 USER_AGENT = "RLHF-Autonomous-Continual-Learning/1.0 (contact: info@local-rlhf-pipeline.org)"
+_OVERPASS_TAG_RE = re.compile(
+    r'^(?:"[A-Za-z0-9_:-]+"|[A-Za-z0-9_:-]+)(?:[ \t]*=[ \t]*(?:"[A-Za-z0-9_: -]+"|[A-Za-z0-9_:-]+))?$'
+)
 
 
 class OpenStreetMapSource(BaseIngestionSource):
@@ -147,9 +151,14 @@ out body 20;"""
         self, client: httpx.AsyncClient, query_tag: str, max_results: int = 5
     ) -> list[ScrapedDocumentSchema]:
         """Directly query Overpass API by tag or amenity and return document schemas."""
+        tag = query_tag.strip()
+        if not tag or not _OVERPASS_TAG_RE.fullmatch(tag):
+            logger.warning(f"Rejected invalid Overpass query tag: {query_tag!r}")
+            return []
+        bounded_max = max(1, min(int(max_results), 50))
         ql = f"""[out:json][timeout:10];
-node[{query_tag}];
-out body {max_results};"""
+node[{tag}];
+out body {bounded_max};"""
         docs = []
         try:
             resp = await client.post(OVERPASS_URL, data={"data": ql})

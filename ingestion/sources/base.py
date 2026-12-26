@@ -1,6 +1,8 @@
 """Base abstraction and URL normalization utilities for ingestion sources."""
 
 from abc import ABC, abstractmethod
+import ipaddress
+import socket
 from typing import Optional
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 from loguru import logger
@@ -54,7 +56,10 @@ def canonicalize_url(raw_url: str) -> Optional[str]:
     """Normalize URL, remove tracking query parameters, strip fragments, and discard binaries."""
     try:
         parsed = urlparse(raw_url.strip())
-        if parsed.scheme not in ("http", "https"):
+        scheme = parsed.scheme.lower()
+        if scheme not in ("http", "https") or not parsed.hostname:
+            return None
+        if parsed.username or parsed.password:
             return None
 
         # Check for disallowed binary extensions in path
@@ -70,11 +75,11 @@ def canonicalize_url(raw_url: str) -> Optional[str]:
             if k.lower() not in TRACKING_QUERY_PARAMS and not k.lower().startswith("utm_")
         ]
 
-        # Normalize hostname to lowercase and strip default ports
+        # Normalize hostname to lowercase and strip scheme-matching default port only
         netloc = parsed.netloc.lower()
-        if netloc.endswith(":80"):
+        if scheme == "http" and netloc.endswith(":80"):
             netloc = netloc[:-3]
-        elif netloc.endswith(":443"):
+        elif scheme == "https" and netloc.endswith(":443"):
             netloc = netloc[:-4]
 
         # Strip fragment (#) and trailing slashes from path
@@ -82,7 +87,7 @@ def canonicalize_url(raw_url: str) -> Optional[str]:
 
         canonical = urlunparse(
             (
-                parsed.scheme.lower(),
+                scheme,
                 netloc,
                 path,
                 "",  # params
@@ -94,6 +99,51 @@ def canonicalize_url(raw_url: str) -> Optional[str]:
     except Exception as e:
         logger.debug(f"Failed to canonicalize URL '{raw_url}': {e}")
         return None
+
+
+_NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
+
+
+def _is_public_ip(raw_ip: str) -> bool:
+    """Return True only for globally routable unicast IP addresses."""
+    ip = ipaddress.ip_address(raw_ip.split("%", 1)[0])
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip in _NAT64_WELL_KNOWN:
+            return False
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        elif ip.sixtofour is not None:
+            ip = ip.sixtofour
+        elif ip.teredo is not None:
+            return _is_public_ip(str(ip.teredo[0])) and _is_public_ip(str(ip.teredo[1]))
+    return ip.is_global and not ip.is_multicast
+
+
+def is_safe_public_url(raw_url: str) -> bool:
+    """Reject non-HTTP(S), userinfo, local hostnames, and non-global IP targets (SSRF guard)."""
+    try:
+        parsed = urlparse(raw_url.strip())
+        scheme = parsed.scheme.lower()
+        if scheme not in ("http", "https") or not parsed.hostname:
+            return False
+        if parsed.username or parsed.password:
+            return False
+
+        hostname = parsed.hostname.rstrip(".").lower()
+        if not hostname or hostname == "localhost" or hostname.endswith((".localhost", ".local", ".internal")):
+            return False
+
+        try:
+            return _is_public_ip(hostname)
+        except ValueError:
+            pass
+
+        # shortcut: resolves DNS before httpx connects; pin resolved IPs via custom transport if defending against active DNS rebinding
+        port = parsed.port or (443 if scheme == "https" else 80)
+        infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+        return bool(infos) and all(_is_public_ip(info[4][0]) for info in infos)
+    except (OSError, ValueError):
+        return False
 
 
 class BaseIngestionSource(ABC):

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, is_dataclass
 from pathlib import Path
 from typing import Callable, Optional, Sequence, Union
 
@@ -193,11 +193,12 @@ class GRPOTrainer:
         """Persist Actor checkpoint to disk."""
         path = Path(checkpoint_path)
         path.parent.mkdir(parents=True, exist_ok=True)
+        cfg = getattr(self.actor, "config", None)
         torch.save(
             {
                 "actor_state_dict": self.actor.state_dict(),
                 "optimizer_state_dict": self.optimizer.state_dict(),
-                "config": getattr(self.actor, "config", None),
+                "config": asdict(cfg) if is_dataclass(cfg) and not isinstance(cfg, type) else cfg,
             },
             path,
         )
@@ -206,7 +207,7 @@ class GRPOTrainer:
     def load_checkpoint(self, checkpoint_path: Union[str, Path]) -> None:
         """Load Actor state dict from checkpoint."""
         path = Path(checkpoint_path)
-        checkpoint = torch.load(path, map_location=self.device, weights_only=False)
+        checkpoint = torch.load(path, map_location=self.device, weights_only=True)
         self.actor.load_state_dict(checkpoint["actor_state_dict"])
         if "optimizer_state_dict" in checkpoint:
             self.optimizer.load_state_dict(checkpoint["optimizer_state_dict"])

@@ -23,6 +23,7 @@ try:
 
         APP_HOST: str = "0.0.0.0"
         APP_PORT: int = 8000
+        API_KEY: str = ""
         CLOUDFLARE_TUNNEL_PORT: int = 8000
 
         LOG_LEVEL: str = "INFO"
@@ -57,6 +58,7 @@ except ImportError:
 
         APP_HOST: str = os.getenv("APP_HOST", "0.0.0.0")
         APP_PORT: int = int(os.getenv("APP_PORT", "8000"))
+        API_KEY: str = os.getenv("API_KEY", "")
         CLOUDFLARE_TUNNEL_PORT: int = int(os.getenv("CLOUDFLARE_TUNNEL_PORT", "8000"))
 
         LOG_LEVEL: str = os.getenv("LOG_LEVEL", "INFO")

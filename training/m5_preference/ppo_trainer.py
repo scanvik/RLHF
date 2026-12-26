@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from typing import Callable, Optional, Sequence, Union
 
@@ -287,13 +288,14 @@ class PPOTrainer:
         """Persist Actor and Critic checkpoints to disk."""
         path = Path(checkpoint_path)
         path.parent.mkdir(parents=True, exist_ok=True)
+        cfg = getattr(self.actor, "config", None)
         torch.save(
             {
                 "actor_state_dict": self.actor.state_dict(),
                 "critic_state_dict": self.critic.state_dict(),
                 "actor_optimizer_state_dict": self.actor_optimizer.state_dict(),
                 "critic_optimizer_state_dict": self.critic_optimizer.state_dict(),
-                "config": getattr(self.actor, "config", None),
+                "config": asdict(cfg) if is_dataclass(cfg) and not isinstance(cfg, type) else cfg,
             },
             path,
         )
@@ -302,7 +304,7 @@ class PPOTrainer:
     def load_checkpoint(self, checkpoint_path: Union[str, Path]) -> None:
         """Load Actor and Critic state dicts from checkpoint."""
         path = Path(checkpoint_path)
-        checkpoint = torch.load(path, map_location=self.device, weights_only=False)
+        checkpoint = torch.load(path, map_location=self.device, weights_only=True)
         self.actor.load_state_dict(checkpoint["actor_state_dict"])
         self.critic.load_state_dict(checkpoint["critic_state_dict"])
         if "actor_optimizer_state_dict" in checkpoint:

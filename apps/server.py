@@ -1,11 +1,13 @@
+import hmac
 import os
 import re
 from functools import partial
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
+from loguru import logger
 from pydantic import BaseModel, Field
 
 from apps.learning_jobs import LearningJobManager
@@ -17,7 +19,7 @@ from training.m3_sft.hf_worker import HuggingFaceLoRAWorker
 
 
 class QueryRequest(BaseModel):
-    query: str = Field(..., min_length=1, description="Natural language user query")
+    query: str = Field(..., min_length=1, max_length=4096, description="Natural language user query")
     top_k: int = Field(default=3, ge=1, le=20, description="Number of evidence documents to retrieve")
     stream: bool = Field(
         default=False,
@@ -81,6 +83,19 @@ def create_app(
     if jobs is None and worker is not None:
         jobs = LearningJobManager()
     use_ollama_backend = is_default_app
+
+    def require_admin_auth(request: Request) -> None:
+        raw_key = os.getenv("API_KEY")
+        expected = (settings.API_KEY if raw_key is None else raw_key).strip()
+        if not expected:
+            return
+        supplied = request.headers.get("x-api-key", "").strip()
+        if not supplied:
+            auth = request.headers.get("authorization", "")
+            if auth.lower().startswith("bearer "):
+                supplied = auth[7:].strip()
+        if not supplied or not hmac.compare_digest(supplied, expected):
+            raise HTTPException(status_code=401, detail="Invalid or missing API key.")
 
     def promote_ollama_candidate(model_tag: str) -> int:
         version = mgr.promote_candidate(candidate_model=model_tag)
@@ -217,13 +232,15 @@ def create_app(
             result["research"] = collection
             return QueryResponse(**result)
         except httpx.HTTPError as e:
-            raise HTTPException(status_code=502, detail=f"Ollama inference failed: {e}") from e
+            logger.error(f"Ollama inference failed: {e}")
+            raise HTTPException(status_code=502, detail="Upstream Ollama inference failed.") from e
         except HTTPException:
             raise
         except Exception as e:
-            raise HTTPException(status_code=500, detail=str(e)) from e
+            logger.exception("Unhandled error in /query")
+            raise HTTPException(status_code=500, detail="Internal server error.") from e
 
-    @app.post("/trigger_learning")
+    @app.post("/trigger_learning", dependencies=[Depends(require_admin_auth)])
     async def trigger_learning_cycle(req: TriggerLearningRequest):
         if worker is not None and jobs is not None:
             if knowledge is None or knowledge.replay_buffer.get_stats()["web_count"] == 0:
@@ -250,7 +267,8 @@ def create_app(
                     "forced": req.force,
                 }
             except Exception as e:
-                raise HTTPException(status_code=500, detail=str(e)) from e
+                logger.exception("Failed to submit background learning job")
+                raise HTTPException(status_code=500, detail="Internal server error.") from e
         try:
             report = await run_in_threadpool(
                 orch.execute_continual_learning_cycle,
@@ -265,7 +283,8 @@ def create_app(
                 mgr.rollback_to_anchor()
             return report
         except Exception as e:
-            raise HTTPException(status_code=500, detail=str(e)) from e
+            logger.exception("Unhandled error in /trigger_learning")
+            raise HTTPException(status_code=500, detail="Internal server error.") from e
 
     @app.get("/learning/jobs/{job_id}")
     async def get_learning_job(job_id: str):
@@ -276,7 +295,7 @@ def create_app(
             raise HTTPException(status_code=404, detail="Learning job not found.")
         return job
 
-    @app.post("/models/promote")
+    @app.post("/models/promote", dependencies=[Depends(require_admin_auth)])
     async def promote_model(req: PromoteModelRequest):
         cand = orch.candidate_model
         if cand is None:
@@ -295,9 +314,10 @@ def create_app(
                 "active_readers": mgr.get_stats()["active_readers"],
             }
         except Exception as e:
-            raise HTTPException(status_code=500, detail=str(e)) from e
+            logger.exception("Unhandled error in /models/promote")
+            raise HTTPException(status_code=500, detail="Internal server error.") from e
 
-    @app.post("/models/rollback")
+    @app.post("/models/rollback", dependencies=[Depends(require_admin_auth)])
     async def rollback_model():
         try:
             new_v = mgr.rollback_to_anchor()
@@ -310,6 +330,7 @@ def create_app(
                 "anchor_restored": True,
             }
         except Exception as e:
-            raise HTTPException(status_code=500, detail=str(e)) from e
+            logger.exception("Unhandled error in /models/rollback")
+            raise HTTPException(status_code=500, detail="Internal server error.") from e
 
     return app

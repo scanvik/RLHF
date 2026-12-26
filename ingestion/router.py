@@ -141,7 +141,10 @@ class IngestionRouter:
             if not doc.sha256_hash:
                 doc.compute_hash()
 
-            clean_url = canonicalize_url(doc.url) or doc.url
+            clean_url = canonicalize_url(doc.url)
+            if not clean_url:
+                logger.debug(f"Skipping document with invalid or disallowed URL: {doc.url}")
+                continue
 
             # Filter out already seen hashes or URLs to save training compute
             if self.provenance.is_seen_hash(doc.sha256_hash) or (clean_url and self.provenance.is_seen_url(clean_url)):
