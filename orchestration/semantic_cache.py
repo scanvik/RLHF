@@ -8,6 +8,12 @@ import torch
 from retrieval.dense import SimpleHashEmbedder
 
 
+#: Scope used by callers that don't pass one (e.g. existing tests/scripts),
+#: preserving prior single-pool behavior for anything that doesn't opt in to
+#: per-caller isolation.
+DEFAULT_CACHE_SCOPE = "__default__"
+
+
 @dataclass
 class SemanticCacheEntry:
     """Cached response entry with dense embedding and metadata."""
@@ -17,6 +23,11 @@ class SemanticCacheEntry:
     metadata: Dict[str, Any] = field(default_factory=dict)
     timestamp: float = field(default_factory=time.time)
     hit_count: int = 0
+    #: Isolation key (e.g. caller identity) this entry may be served back to.
+    #: A cache hit is only ever returned to a lookup() in the same scope, so
+    #: one caller's cached (and possibly poisoned/attacker-influenced) response
+    #: can never be replayed to a different caller. See orchestration docs.
+    scope: str = DEFAULT_CACHE_SCOPE
 
 
 class SemanticCache:
@@ -52,8 +63,14 @@ class SemanticCache:
             vec = vec / norm
         return vec
 
-    def lookup(self, query: str) -> Optional[Tuple[str, float, Dict[str, Any]]]:
-        """Perform semantic cache lookup.
+    def lookup(
+        self, query: str, scope: str = DEFAULT_CACHE_SCOPE
+    ) -> Optional[Tuple[str, float, Dict[str, Any]]]:
+        """Perform semantic cache lookup, restricted to entries from the same scope.
+
+        `scope` identifies the caller (e.g. client address or session id). Only
+        entries previously stored with a matching scope are eligible, so one
+        caller's cached response is never returned to a different caller.
 
         Returns:
             (response, cosine_similarity, metadata) if max similarity >= threshold, else None.
@@ -69,12 +86,14 @@ class SemanticCache:
                 self.entries = [
                     e for e in self.entries if (current_time - e.timestamp) <= self.ttl_seconds
                 ]
-                if not self.entries:
-                    self.total_misses += 1
-                    return None
+
+            scoped_entries = [e for e in self.entries if e.scope == scope]
+            if not scoped_entries:
+                self.total_misses += 1
+                return None
 
             q_vec = self._get_embedding(query)
-            cached_matrix = torch.stack([e.embedding for e in self.entries])
+            cached_matrix = torch.stack([e.embedding for e in scoped_entries])
             similarities = torch.matmul(cached_matrix, q_vec)
 
             best_idx = int(torch.argmax(similarities).item())
@@ -82,7 +101,7 @@ class SemanticCache:
 
             if best_sim >= self.similarity_threshold:
                 self.total_hits += 1
-                entry = self.entries[best_idx]
+                entry = scoped_entries[best_idx]
                 entry.hit_count += 1
                 return entry.response, best_sim, dict(entry.metadata)
 
@@ -94,8 +113,9 @@ class SemanticCache:
         query: str,
         response: str,
         metadata: Optional[Dict[str, Any]] = None,
+        scope: str = DEFAULT_CACHE_SCOPE,
     ) -> None:
-        """Store query and response into semantic cache."""
+        """Store query and response into semantic cache under the given scope."""
         if not query.strip() or not response.strip():
             return
 
@@ -113,6 +133,7 @@ class SemanticCache:
                     metadata=metadata or {},
                     timestamp=time.time(),
                     hit_count=0,
+                    scope=scope,
                 )
             )
 
