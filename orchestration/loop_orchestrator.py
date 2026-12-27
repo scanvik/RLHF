@@ -23,7 +23,7 @@ from evaluation.citation_verifier import CitationVerifier
 from evaluation.statistical_gating import GateDecision, StatisticalReleaseGate
 from orchestration.async_queue import AsyncEventQueue, TelemetryEvent
 from orchestration.coalescer import RequestCoalescer
-from orchestration.semantic_cache import SemanticCache
+from orchestration.semantic_cache import DEFAULT_CACHE_SCOPE, SemanticCache
 from retrieval.hybrid import HybridRetriever
 from retrieval.schemas import RetrievalDocument, SearchResult
 from training.m5_preference.alignment_engine import AlignmentEngine, AlignmentStrategy
@@ -137,17 +137,24 @@ class ContinualLearningOrchestrator:
         top_k: int = 3,
         generator_fn: Optional[Callable[[str, List[SearchResult], Any], str]] = None,
         active_model: Any = _USE_ORCHESTRATOR_MODEL,
+        cache_scope: str = DEFAULT_CACHE_SCOPE,
     ) -> Dict[str, Any]:
         """High-concurrency query path: Semantic Cache -> Hybrid Retrieval -> Active Model.
 
         Bypasses retrieval and inference if query hits L1 semantic cache (< 5ms).
         Emits non-blocking telemetry events for out-of-band continuous ingestion.
+
+        `cache_scope` isolates the semantic cache per caller (e.g. client
+        address): a cached response is only ever replayed to a lookup made with
+        the same scope, so one caller cannot be served another caller's
+        (possibly attacker-influenced) cached answer. Callers that don't pass
+        one share the prior, single-pool behavior.
         """
         self.total_queries_served += 1
         clean_query = query.strip()
 
         # Step 1: L1 Semantic Cache lookup
-        cache_hit = self.semantic_cache.lookup(clean_query)
+        cache_hit = self.semantic_cache.lookup(clean_query, scope=cache_scope)
         if cache_hit is not None:
             cached_resp, sim, meta = cache_hit
             # Emit telemetry
@@ -240,6 +247,7 @@ class ContinualLearningOrchestrator:
             query=clean_query,
             response=response,
             metadata={"evidence": evidence_dicts},
+            scope=cache_scope,
         )
 
         # Step 5: Non-blocking asynchronous event emission for request coalescing
